@@ -8,6 +8,8 @@ from tkinter import ttk, messagebox
 import tkinter.font as tkfont
 from typing import Dict, List, Optional, Any, Tuple, Set, Callable
 from math import ceil, sqrt
+from copy import deepcopy
+from datetime import datetime
 import logging
 
 import customtkinter as ctk
@@ -56,6 +58,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
     SNAP_DISTANCE = 12
     ZONE_MIN_GAP = 24
     DRAG_START_THRESHOLD = 4
+    SELECT_OVERLAP_RATIO = 0.15
 
     # 门派排序顺序
     SECT_ORDER = ["青云门", "焚香谷", "鬼王宗", "合欢派", "天音阁", "灵汐阁"]
@@ -63,7 +66,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
     # 缩放级别配置
     ZOOM_LEVELS = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5]  # 100%, 90%, 80%, 70%, 60%, 50%
     ZOOM_LABELS = ["100%", "90%", "80%", "70%", "60%", "50%"]
-    DEFAULT_ZOOM_INDEX = 2  # 默认100%
+    DEFAULT_ZOOM_INDEX = 2  # 默认80%
 
     def __init__(self, parent, data_service, **kwargs):
         super().__init__(parent, fg_color=COLORS["bg_primary"], corner_radius=0)
@@ -99,12 +102,23 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self.select_box: Optional[Dict[str, Any]] = None
         self.pending_canvas_action: Optional[Dict[str, Any]] = None
         self.pending_floating_action: Optional[Dict[str, Any]] = None
+        self.drop_preview: Optional[Dict[str, Any]] = None
+        self.zone_avoid_preview: Optional[Dict[str, Any]] = None
+        self._drag_count_hint_items: List[int] = []
+
+        # 撤销/重做历史
+        self.undo_stack: List[Dict[str, Any]] = []
+        self.redo_stack: List[Dict[str, Any]] = []
+        self._pending_history_action: Optional[Dict[str, Any]] = None
+        self._history_restoring = False
+        self._suspend_history_capture = False
+        self._history_limit = 50
         
         # 功能开关
         self.snap_enabled = True
         self.hide_rating = False
         self.hide_data = False
-        self.data_mode = "season"  # "season" 或 "latest"
+        self.data_mode = "season"  # "season"、"latest"（最新场次）或 "attendance"
         
         # 平移累积
         self.pan_accum = {"x": 0.0, "y": 0.0}
@@ -161,6 +175,14 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         # 自动保存回调（操作后自动保存）
         self.auto_save_callback: Optional[Callable] = None
+        self.save_status_label = None
+        self.search_status_label = None
+        self.search_var = tk.StringVar()
+        self._search_last_query = ""
+        self._search_matches: List[str] = []
+        self._search_index = -1
+        self._leave_render_after_id = None
+        self._ungroup_render_after_id = None
 
         # ===== 请假分区支持 =====
         # 默认分区（不可删除）：未分团、请假
@@ -275,9 +297,9 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         # 悬浮区卡片也要跟随缩放比例重绘
         if hasattr(self, "leave_canvas"):
-            self._render_leave_cards()
+            self._schedule_leave_render()
         if hasattr(self, "ungroup_canvas"):
-            self._render_ungroup_cards()
+            self._schedule_ungroup_render()
 
         # 恢复视图位置
         self._restore_view()
@@ -450,6 +472,49 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         config_frame.pack_forget()
         config_frame.pack(side="left", padx=10)
         config_frame.configure(height=50)
+
+        search_frame = ctk.CTkFrame(config_row, fg_color="transparent")
+        search_frame.pack(side="left", padx=(4, 10))
+        self.search_entry = ctk.CTkEntry(
+            search_frame,
+            textvariable=self.search_var,
+            placeholder_text="搜索玩家",
+            width=160,
+            height=30,
+            fg_color=COLORS["bg_secondary"],
+            border_color=COLORS["border"],
+            text_color=COLORS["text_primary"],
+            font=("Microsoft YaHei UI", 11)
+        )
+        self.search_entry.pack(side="left", padx=(0, 4))
+        self.search_entry.bind("<Return>", self._search_player)
+        ctk.CTkButton(
+            search_frame,
+            text="定位",
+            command=self._search_player,
+            width=48,
+            height=30,
+            fg_color="#2a3a4a",
+            hover_color="#3a4a5a",
+            text_color="#FFFFFF",
+            font=("Microsoft YaHei UI", 11, "bold")
+        ).pack(side="left")
+        self.search_status_label = ctk.CTkLabel(
+            search_frame,
+            text="",
+            font=("Microsoft YaHei UI", 10),
+            text_color=COLORS["text_muted"],
+            width=90
+        )
+        self.search_status_label.pack(side="left", padx=(8, 0))
+
+        self.save_status_label = ctk.CTkLabel(
+            config_row,
+            text="未保存配置",
+            font=("Microsoft YaHei UI", 10),
+            text_color=COLORS["text_muted"]
+        )
+        self.save_status_label.pack(side="right", padx=(0, 8))
         # 应用按钮
         btn_frame.pack_forget()
         btn_frame.pack(side="right", padx=10)
@@ -494,7 +559,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         ctk.CTkLabel(
             tip,
-            text="🖱️ 左键拖拽卡片  |  Ctrl+左键 多选  |  左键空白处 框选  |  右键 平移画布  |  双击区域 自动整理",
+            text="🖱️ 左键拖拽卡片  |  Ctrl+左键 多选  |  空白处框选  |  右键平移  |  滚轮滚动  |  Ctrl+滚轮缩放  |  双击区域整理",
             font=("Microsoft YaHei UI", 11),
             text_color=COLORS["text_muted"]
         ).pack(expand=True)
@@ -508,12 +573,20 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self.canvas.bind("<ButtonRelease-3>", self._on_right_up)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind("<Control-ButtonPress-1>", self._on_ctrl_click)
+        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_mousewheel)
+        self.canvas.bind("<Button-4>", self._on_mousewheel)  # Linux/Unix
+        self.canvas.bind("<Button-5>", self._on_mousewheel)  # Linux/Unix
+        self.canvas.bind("<Shift-Button-4>", self._on_shift_mousewheel)  # Linux/Unix
+        self.canvas.bind("<Shift-Button-5>", self._on_shift_mousewheel)  # Linux/Unix
         
         # 缩放事件（Ctrl+滚轮）
         self.canvas.bind("<Control-MouseWheel>", self._on_zoom_wheel)
         self.canvas.bind("<Control-Button-4>", self._on_zoom_wheel)  # Linux/Unix
         self.canvas.bind("<Control-Button-5>", self._on_zoom_wheel)  # Linux/Unix
+        root = self.winfo_toplevel()
+        root.bind("<Control-z>", self._undo, add="+")
+        root.bind("<Control-y>", self._redo, add="+")
+        root.bind("<Control-Shift-Z>", self._redo, add="+")
 
     def _create_leave_sidebar(self, parent):
         """创建请假区侧边栏（使用 Canvas 绘制卡片）"""
@@ -524,10 +597,11 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             corner_radius=8,
             border_width=1,
             border_color=COLORS["gold_dark"],
-            width=280
+            width=self._to_ctk_size(self._get_leave_single_column_width())
         )
         self.leave_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 2), pady=2)
         self.leave_frame.grid_propagate(False)
+        self.leave_frame.pack_propagate(False)
         
         # 请假栏标题
         header = ctk.CTkFrame(self.leave_frame, fg_color="transparent")
@@ -556,11 +630,13 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # ===== Canvas 替代 ScrollableFrame =====
         # 创建 Canvas 和 Scrollbar
+        leave_metrics = self._get_floating_card_metrics()
         self.leave_canvas = tk.Canvas(
             self.leave_frame,
             bg="#1a1d22",
             highlightthickness=0,
-            bd=0
+            bd=0,
+            width=max(1, int(leave_metrics["pad_x"] * 2 + leave_metrics["card_w"]))
         )
         self.leave_scrollbar = ttk.Scrollbar(
             self.leave_frame,
@@ -595,24 +671,38 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self.leave_canvas.bind("<B1-Motion>", self._on_leave_canvas_drag)
         self.leave_canvas.bind("<ButtonRelease-1>", self._on_leave_canvas_release)
         self.leave_canvas.bind("<ButtonPress-3>", lambda e: self._on_floating_canvas_right_click(e, "请假"))
+        self.leave_canvas.bind("<Configure>", lambda e: self._schedule_leave_render())
         
         # 渲染请假卡片
-        self._render_leave_cards()
+        self._schedule_leave_render()
     
     def _toggle_leave_sidebar(self):
         """切换请假区侧边栏折叠状态"""
         self._leave_collapsed = not self._leave_collapsed
         
         if self._leave_collapsed:
-            self.leave_frame.configure(width=40)
+            self._configure_ctk_width(self.leave_frame, 40)
             self.leave_canvas.pack_forget()
             self.leave_scrollbar.pack_forget()
             self._leave_collapse_btn.configure(text="+")
         else:
-            self.leave_frame.configure(width=280)
+            self._configure_ctk_width(self.leave_frame, self._get_leave_single_column_width())
             self.leave_scrollbar.pack(side="right", fill="y", padx=(0, 2), pady=8)
             self.leave_canvas.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
             self._leave_collapse_btn.configure(text="−")
+            self._schedule_leave_render()
+
+    def _schedule_leave_render(self):
+        """在布局稳定后渲染请假栏，避免用到上一帧的高度。"""
+        if getattr(self, "_leave_render_after_id", None):
+            return
+
+        def render_after_layout():
+            self._leave_render_after_id = None
+            if hasattr(self, "leave_canvas"):
+                self._render_leave_cards()
+
+        self._leave_render_after_id = self.after_idle(render_after_layout)
 
     def _get_floating_card_metrics(self) -> Dict[str, float]:
         """获取悬浮区卡片尺寸，跟随沙盘缩放比例。"""
@@ -634,6 +724,132 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "name_font": max(8, int(11 * scale)),
             "data_font": max(8, int(10 * scale)),
             "empty_font": max(8, int(11 * scale)),
+        }
+
+    def _get_leave_single_column_width(self, metrics: Dict[str, float] = None) -> int:
+        metrics = metrics or self._get_floating_card_metrics()
+        return int(metrics["pad_x"] * 2 + metrics["card_w"] + get_px(18))
+
+    def _to_ctk_size(self, pixel_value: float) -> int:
+        try:
+            scale = ctk.ScalingTracker.get_widget_scaling(self)
+        except Exception:
+            scale = 1.0
+        if not scale:
+            scale = 1.0
+        return max(1, int(round(pixel_value / scale)))
+
+    def _configure_ctk_width(self, widget, pixel_width: float):
+        widget.configure(width=self._to_ctk_size(pixel_width))
+
+    def _configure_ctk_height(self, widget, pixel_height: float):
+        widget.configure(height=self._to_ctk_size(pixel_height))
+
+    def _get_leave_columns_width(self, col_count: int, metrics: Dict[str, float] = None) -> int:
+        metrics = metrics or self._get_floating_card_metrics()
+        col_count = max(1, col_count)
+        content_w = (
+            metrics["pad_x"] * 2
+            + col_count * metrics["card_w"]
+            + max(0, col_count - 1) * metrics["leave_spacing"]
+        )
+        return int(content_w + get_px(18))
+
+    def _get_ungroup_single_row_height(self, metrics: Dict[str, float] = None) -> int:
+        metrics = metrics or self._get_floating_card_metrics()
+        return self._get_ungroup_rows_height(1, metrics)
+
+    def _get_ungroup_rows_height(self, row_count: int, metrics: Dict[str, float] = None) -> int:
+        metrics = metrics or self._get_floating_card_metrics()
+        row_count = max(1, row_count)
+        if hasattr(self, "ungroup_header"):
+            header_h = self.ungroup_header.winfo_height()
+            if header_h <= 1:
+                header_h = self.ungroup_header.winfo_reqheight()
+        else:
+            header_h = get_px(36)
+        rows_h = row_count * metrics["card_h"] + max(0, row_count - 1) * metrics["ungroup_spacing"]
+        return int(header_h + get_px(15) + metrics["pad_x"] * 2 + rows_h + get_px(4))
+
+    @staticmethod
+    def _calculate_wrapped_card_layout(
+        item_count: int,
+        available_w: float,
+        card_w: float,
+        card_h: float,
+        spacing: float,
+        pad_x: float,
+    ) -> Dict[str, float]:
+        cards_per_row = max(1, int((max(card_w, available_w - pad_x * 2) + spacing) // (card_w + spacing)))
+        row_count = max(1, ceil(max(0, item_count) / cards_per_row))
+        content_w = pad_x * 2 + min(max(0, item_count), cards_per_row) * card_w
+        content_w += max(0, min(max(0, item_count), cards_per_row) - 1) * spacing
+        content_h = pad_x * 2 + row_count * card_h + max(0, row_count - 1) * spacing
+        return {
+            "cards_per_row": cards_per_row,
+            "row_count": row_count,
+            "content_w": content_w,
+            "content_h": content_h,
+        }
+
+    @staticmethod
+    def _calculate_vertical_wrapped_card_layout(
+        item_count: int,
+        available_w: float,
+        card_w: float,
+        card_h: float,
+        spacing: float,
+        pad_x: float,
+    ) -> Dict[str, float]:
+        max_cols_fit = max(1, int((max(card_w, available_w - pad_x * 2) + spacing) // (card_w + spacing)))
+        row_count = max(1, ceil(max(0, item_count) / max_cols_fit))
+        col_count = max(1, ceil(max(0, item_count) / row_count))
+        content_w = pad_x * 2 + col_count * card_w + max(0, col_count - 1) * spacing
+        content_h = pad_x * 2 + row_count * card_h + max(0, row_count - 1) * spacing
+        return {
+            "cards_per_col": row_count,
+            "col_count": col_count,
+            "row_count": row_count,
+            "content_w": content_w,
+            "content_h": content_h,
+        }
+
+    @staticmethod
+    def _calculate_column_wrapped_layout(
+        item_count: int,
+        available_h: float,
+        max_available_w: float,
+        card_w: float,
+        card_h: float,
+        spacing: float,
+        pad_x: float,
+        chrome_w: float,
+        bottom_guard: float = 0,
+    ) -> Dict[str, float]:
+        usable_h = max(card_h, available_h - pad_x * 2 - max(0, bottom_guard))
+        cards_per_col_limit = max(1, int((usable_h + spacing) // (card_h + spacing)))
+        natural_col_count = max(1, ceil(max(0, item_count) / cards_per_col_limit))
+        max_cols_fit = max(1, int((max_available_w - pad_x * 2 - chrome_w + spacing) // (card_w + spacing)))
+        col_count = max(1, min(natural_col_count, max_cols_fit))
+        while col_count > 1:
+            fewer_cols = col_count - 1
+            rows_with_fewer_cols = ceil(max(0, item_count) / fewer_cols)
+            if rows_with_fewer_cols > cards_per_col_limit:
+                break
+            col_count = fewer_cols
+
+        cards_per_col = cards_per_col_limit
+        content_w = pad_x * 2 + col_count * card_w + max(0, col_count - 1) * spacing
+        visible_rows = min(max(0, item_count), cards_per_col)
+        content_h = pad_x * 2 + visible_rows * card_h + max(0, visible_rows - 1) * spacing
+        return {
+            "cards_per_col_limit": cards_per_col_limit,
+            "col_count": col_count,
+            "cards_per_col": cards_per_col,
+            "content_w": content_w,
+            "content_h": content_h,
+            "bottom_guard": bottom_guard,
+            "usable_h": usable_h,
         }
 
     def _create_drag_preview(self, player_name: str, event, grab_offset: Tuple[float, float] = None):
@@ -771,6 +987,54 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 setattr(self, attr, None)
         self._drag_preview_grab_offset = None
 
+    def _update_canvas_drag_count_hint(self, event):
+        """在主画布拖动多选卡片时显示已选人数。"""
+        count = len(self.selected)
+        if count <= 1:
+            self._clear_drag_count_hint()
+            return
+
+        raw_x = self.canvas.canvasx(event.x)
+        raw_y = self.canvas.canvasy(event.y)
+        x = raw_x + get_px(18)
+        y = raw_y - get_px(18)
+        text = f"已选 {count} 人"
+
+        if not self._drag_count_hint_items:
+            font = ("Microsoft YaHei UI", max(9, int(11 * self.zoom)), "bold")
+            bg = self.canvas.create_rectangle(
+                x, y, x + get_px(80), y + get_px(24),
+                fill="#1a1d22",
+                outline=COLORS["gold"],
+                width=1,
+                tags="drag_count_hint"
+            )
+            label = self.canvas.create_text(
+                x + get_px(40), y + get_px(12),
+                text=text,
+                fill=COLORS["gold"],
+                font=font,
+                tags="drag_count_hint"
+            )
+            self._drag_count_hint_items = [bg, label]
+        else:
+            bg, label = self._drag_count_hint_items
+            self.canvas.coords(bg, x, y, x + get_px(80), y + get_px(24))
+            self.canvas.coords(label, x + get_px(40), y + get_px(12))
+            self.canvas.itemconfigure(label, text=text)
+        self.canvas.tag_raise("drag_count_hint")
+
+    def _clear_drag_count_hint(self):
+        """清理主画布拖拽人数提示。"""
+        if not self._drag_count_hint_items:
+            return
+        for item_id in self._drag_count_hint_items:
+            try:
+                self.canvas.delete(item_id)
+            except tk.TclError:
+                pass
+        self._drag_count_hint_items = []
+
     def _create_multi_drag_preview(
         self,
         player_names: List[str],
@@ -794,8 +1058,11 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         max_y = max(source_card_map[p]["y"] + source_card_map[p]["h"] for p in player_names if p in source_card_map)
 
         pad = max(1, get_px(6))
-        w = max(1, int(max_x - min_x + pad * 2))
-        h = max(1, int(max_y - min_y + pad * 2))
+        badge_h = get_px(22) if len(player_names) > 1 else 0
+        badge_gap = get_px(4) if badge_h else 0
+        content_offset_y = badge_h + badge_gap
+        w = max(1, int(max_x - min_x + pad * 2), get_px(96) if badge_h else 1)
+        h = max(1, int(max_y - min_y + pad * 2 + content_offset_y))
 
         self._destroy_drag_preview()
 
@@ -815,13 +1082,27 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         )
         preview_canvas.pack(fill="both", expand=True)
 
+        if badge_h:
+            preview_canvas.create_rectangle(
+                pad, pad // 2, min(w - pad, pad + get_px(88)), pad // 2 + badge_h,
+                fill="#1a1d22",
+                outline=COLORS["gold"],
+                width=1
+            )
+            preview_canvas.create_text(
+                pad + get_px(44), pad // 2 + badge_h / 2,
+                text=f"已选 {len(player_names)} 人",
+                fill=COLORS["gold"],
+                font=("Microsoft YaHei UI", max(9, int(11 * self.zoom)), "bold")
+            )
+
         metrics = self._get_floating_card_metrics()
         for player_name in player_names:
             card_info = source_card_map.get(player_name)
             if not card_info:
                 continue
             x = card_info["x"] - min_x + pad
-            y = card_info["y"] - min_y + pad
+            y = card_info["y"] - min_y + pad + content_offset_y
             self._draw_drag_preview_card_at(
                 preview_canvas,
                 player_name,
@@ -834,10 +1115,10 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         if grab_offset:
             offset_x = primary_info["x"] - min_x + pad + grab_offset[0]
-            offset_y = primary_info["y"] - min_y + pad + grab_offset[1]
+            offset_y = primary_info["y"] - min_y + pad + content_offset_y + grab_offset[1]
         else:
             offset_x = primary_info["x"] - min_x + pad
-            offset_y = primary_info["y"] - min_y + pad
+            offset_y = primary_info["y"] - min_y + pad + content_offset_y
 
         self._drag_preview = preview
         self._drag_preview_size = (w, h)
@@ -960,7 +1241,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         if not card_info:
             return
 
-        for item_id in card_info.get("items", []):
+        visual_items = list((card_info.get("selection_visuals") or {}).values())
+        for item_id in card_info.get("items", []) + visual_items:
             try:
                 canvas.itemconfigure(item_id, state=state)
             except tk.TclError:
@@ -983,17 +1265,87 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         return None
 
     def _apply_floating_selection_state(self, canvas: tk.Canvas, card_map: Dict[str, Dict[str, Any]], player_name: str):
-        """刷新悬浮栏单张卡片的选中描边。"""
+        """刷新悬浮栏单张卡片的选中样式。"""
         card_info = card_map.get(player_name)
         if not card_info:
             return
 
-        outline = COLORS["gold"] if player_name in self.selected else "#3a3f4a"
-        width = 2 if player_name in self.selected else 1
+        if player_name in self.selected:
+            self._apply_floating_selection_visual(canvas, card_info)
+        else:
+            self._remove_floating_selection_visual(canvas, card_info)
+
+    def _apply_floating_selection_visual(self, canvas: tk.Canvas, card_info: Dict[str, Any]):
+        """给未分团/请假卡片添加与主沙盘一致的选中视觉。"""
+        line_w = max(2, int(get_px(2)))
         for key in ("bg", "n_rect"):
             item_id = card_info.get(key)
             if item_id:
-                canvas.itemconfigure(item_id, outline=outline, width=width)
+                canvas.itemconfigure(item_id, outline=COLORS["gold"], width=line_w)
+
+        visuals = card_info.get("selection_visuals")
+        if not visuals:
+            tag = card_info.get("tag", "floating_card")
+            zone_tag = tag.split(":", 1)[0]
+            visual_tags = (zone_tag, tag, "floating_selection_visual")
+            visuals = {
+                "overlay_top": canvas.create_rectangle(0, 0, 0, 0, fill=COLORS["gold"], outline="", stipple="gray25", tags=visual_tags),
+                "overlay_data": canvas.create_rectangle(0, 0, 0, 0, fill=COLORS["gold"], outline="", stipple="gray25", tags=visual_tags),
+                "outline": canvas.create_rectangle(0, 0, 0, 0, fill="", outline=COLORS["gold"], width=max(2, int(get_px(3))), tags=visual_tags),
+            }
+            card_info["selection_visuals"] = visuals
+
+        self._update_floating_selection_visual(canvas, card_info)
+
+    def _remove_floating_selection_visual(self, canvas: tk.Canvas, card_info: Dict[str, Any]):
+        """移除未分团/请假卡片的选中视觉。"""
+        if card_info.get("bg"):
+            canvas.itemconfigure(card_info["bg"], outline="#3a3f4a", width=1)
+        if card_info.get("n_rect"):
+            canvas.itemconfigure(card_info["n_rect"], outline="", width=1)
+
+        visuals = card_info.pop("selection_visuals", None)
+        if visuals:
+            for item_id in visuals.values():
+                canvas.delete(item_id)
+
+    def _update_floating_selection_visual(self, canvas: tk.Canvas, card_info: Dict[str, Any]):
+        """同步未分团/请假卡片选中视觉的位置和层级。"""
+        visuals = card_info.get("selection_visuals")
+        if not visuals:
+            return
+
+        x = card_info["x"]
+        y = card_info["y"]
+        w = card_info["w"]
+        h = card_info["h"]
+        data_h = card_info.get("data_h", 0)
+        top_h = max(0, h - data_h)
+        pad = max(1, int(get_px(2)))
+
+        canvas.coords(visuals["overlay_top"], x, y, x + w, y + top_h)
+        if data_h > 0:
+            canvas.itemconfigure(visuals["overlay_data"], state="normal")
+            canvas.coords(visuals["overlay_data"], x, y + h - data_h, x + w, y + h)
+        else:
+            canvas.itemconfigure(visuals["overlay_data"], state="hidden")
+        canvas.coords(visuals["outline"], x - pad, y - pad, x + w + pad, y + h + pad)
+
+        for key in ("overlay_top", "overlay_data"):
+            canvas.tag_raise(visuals[key])
+
+        text_ids = [
+            card_info.get("r_text"),
+            card_info.get("n_text"),
+            card_info.get("d_text"),
+            *card_info.get("n_strokes", []),
+        ]
+        for text_id in text_ids:
+            if text_id:
+                for key in ("overlay_top", "overlay_data"):
+                    canvas.tag_lower(visuals[key], text_id)
+
+        canvas.tag_raise(visuals["outline"])
 
     def _refresh_floating_selection_states(self):
         """刷新两个悬浮栏的选中描边。"""
@@ -1168,6 +1520,12 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         leave_players = [name for name, card in self.cards.items() if card.get("group") == "请假"]
         
         if not leave_players:
+            if not getattr(self, "_leave_collapsed", False):
+                try:
+                    self._configure_ctk_width(self.leave_frame, self._get_leave_single_column_width(metrics))
+                    self.leave_canvas.configure(width=max(1, int(metrics["pad_x"] * 2 + metrics["card_w"])))
+                except tk.TclError:
+                    pass
             # 显示空提示
             self.leave_canvas.create_text(
                 get_px(100) * metrics["scale"], get_px(50) * metrics["scale"],
@@ -1179,18 +1537,65 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self.leave_canvas.configure(scrollregion=self.leave_canvas.bbox("all"))
             return
         
-        # 计算卡片位置
+        # 计算卡片位置：按可见高度自动换列，避免请假栏纵向超出屏幕
         card_w = metrics["card_w"]
         card_h = metrics["card_h"]
         spacing = metrics["leave_spacing"]
         start_x = metrics["pad_x"]
         start_y = metrics["pad_x"]
-        
-        for idx, player_name in enumerate(leave_players):
-            y = start_y + idx * (card_h + spacing)
-            self._draw_leave_card_on_canvas(player_name, start_x, y, card_w, card_h)
 
-        self.leave_canvas.configure(scrollregion=self.leave_canvas.bbox("all"))
+        canvas_h = self.leave_canvas.winfo_height()
+        if canvas_h <= 1 and hasattr(self, "leave_frame"):
+            canvas_h = self.leave_frame.winfo_height() - get_px(56)
+        if canvas_h <= 1:
+            canvas_h = get_px(720)
+
+        root = self.winfo_toplevel()
+        root_w = root.winfo_width() if root else 0
+        screen_w = root.winfo_screenwidth() if root else self.winfo_screenwidth()
+        max_sidebar_w = int(min(screen_w * 0.45, root_w * 0.5 if root_w > 1 else screen_w * 0.45))
+        chrome_w = get_px(18)
+        bottom_guard = max(start_y, get_px(16))
+
+        layout = self._calculate_column_wrapped_layout(
+            len(leave_players),
+            canvas_h,
+            max_sidebar_w,
+            card_w,
+            card_h,
+            spacing,
+            start_x,
+            chrome_w,
+            bottom_guard,
+        )
+        col_count = int(layout["col_count"])
+        cards_per_col = int(layout["cards_per_col"])
+        content_w = layout["content_w"]
+
+        for idx, player_name in enumerate(leave_players):
+            col = idx // cards_per_col
+            row = idx % cards_per_col
+            x = start_x + col * (card_w + spacing)
+            y = start_y + row * (card_h + spacing)
+            self._draw_leave_card_on_canvas(player_name, x, y, card_w, card_h)
+
+        bbox = self.leave_canvas.bbox("leave_card")
+        if bbox:
+            actual_content_w = bbox[2] + start_x
+            min_w = self._get_leave_single_column_width(metrics)
+            target_w = max(min_w, min(int(actual_content_w + chrome_w), max_sidebar_w))
+            content_w = actual_content_w
+            if not getattr(self, "_leave_collapsed", False):
+                try:
+                    current_w = self.leave_frame.winfo_width()
+                    if abs(current_w - target_w) > get_px(3):
+                        self._configure_ctk_width(self.leave_frame, target_w)
+                    self.leave_canvas.configure(width=max(1, int(actual_content_w)))
+                except tk.TclError:
+                    pass
+
+        content_h = max(canvas_h, layout["content_h"])
+        self.leave_canvas.configure(scrollregion=(0, 0, content_w, content_h))
     
     def _draw_leave_card_on_canvas(self, player_name: str, x: float, y: float, w: float, h: float):
         """在 Canvas 上绘制请假卡片"""
@@ -1256,15 +1661,16 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 名字文字（黑色描边）
         display_name = self._format_name(player_name)
+        stroke_ids = []
         for dx, dy in [(-stroke_d, -stroke_d), (-stroke_d, stroke_d), (stroke_d, -stroke_d), (stroke_d, stroke_d)]:
-            self.leave_canvas.create_text(
+            stroke_ids.append(self.leave_canvas.create_text(
                 x + rating_w + pad_x + dx, y + name_h / 2 + dy,
                 text=display_name,
                 fill="#000000",
                 font=("Microsoft YaHei UI", metrics["name_font"], "bold"),
                 anchor="w",
                 tags=("leave_card", tag, "name_stroke")
-            )
+            ))
         
         n_text = self.leave_canvas.create_text(
             x + rating_w + pad_x, y + name_h / 2,
@@ -1300,8 +1706,14 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "h": h,
             "data_h": data_h,
             "bg": bg_rect,
+            "r_rect": r_rect,
+            "r_text": r_text,
             "n_rect": n_rect,
-            "items": [bg_rect, r_rect, r_text, n_rect, n_text, d_rect, d_text]
+            "n_text": n_text,
+            "n_strokes": stroke_ids,
+            "d_rect": d_rect,
+            "d_text": d_text,
+            "items": [bg_rect, r_rect, r_text, n_rect, *stroke_ids, n_text, d_rect, d_text]
         }
         self._apply_floating_selection_state(self.leave_canvas, self._leave_canvas_cards, player_name)
     
@@ -1330,6 +1742,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """请假区 Canvas 拖拽"""
         if hasattr(self, '_leave_dragging') and self._leave_dragging:
             self._move_drag_preview(event)
+            self._update_floating_drop_preview(event)
         elif getattr(self, "_floating_select_box", None):
             self._update_floating_select_box(event)
         elif self.pending_floating_action:
@@ -1342,6 +1755,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self._leave_dragging = None
             
             self._destroy_drag_preview()
+            self._clear_drop_preview()
             moving_players = list(getattr(self, "_floating_drag_players", [player_name]))
             self._floating_drag_players = []
             
@@ -1355,6 +1769,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 else:
                     for moving_player in moving_players:
                         self._set_floating_card_state(self.leave_canvas, self._leave_canvas_cards, moving_player, "normal")
+                    self._cancel_history_action()
         elif getattr(self, "_floating_select_box", None):
             self._finish_floating_select_box(event)
         elif self.pending_floating_action:
@@ -1364,6 +1779,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """开始拖拽请假卡片"""
         self._leave_dragging = player_name
         self._floating_drag_players = self._get_drag_players(player_name)
+        self._begin_history_action(f"移动 {len(self._floating_drag_players)} 人")
         for moving_player in self._floating_drag_players:
             self._set_floating_card_state(self.leave_canvas, self._leave_canvas_cards, moving_player, "hidden")
         self._create_multi_drag_preview(
@@ -1457,8 +1873,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self._render_cards()
         
         # 刷新显示
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         self._update_zone_labels()
         
         # 自动保存
@@ -1468,6 +1884,9 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """把主画布上的一个或多个玩家移动到未分团/请假悬浮栏。"""
         if target_zone not in self.DEFAULT_ZONES:
             return False
+        history_started = False
+        if not self._pending_history_action:
+            history_started = self._begin_history_action(f"移动 {len(players)} 人")
 
         moved = False
         for player_name in players:
@@ -1481,22 +1900,28 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             moved = True
 
         if not moved:
+            if history_started:
+                self._cancel_history_action()
             return False
 
         self.selected.difference_update(players)
         self._save_positions_realtime()
         self._render_cards()
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         self._rebuild_occupancy_from_cards()
         self._update_zone_labels()
         self._auto_save_config()
+        self._commit_history_action(f"移动 {len(players)} 人")
         return True
 
     def _move_players_to_group(self, players, target_zone: str):
         """把一个或多个玩家移动到主画布分团区域。"""
         if target_zone not in self.zones:
             return False
+        history_started = False
+        if not self._pending_history_action:
+            history_started = self._begin_history_action(f"移动 {len(players)} 人")
 
         moved = False
         for player_name in players:
@@ -1510,16 +1935,19 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             moved = True
 
         if not moved:
+            if history_started:
+                self._cancel_history_action()
             return False
 
         self.selected.difference_update(players)
         self._save_positions_realtime()
         self._render_cards()
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         self._rebuild_occupancy_from_cards()
         self._update_zone_labels()
         self._auto_save_config()
+        self._commit_history_action(f"移动 {len(players)} 人")
         return True
 
     def _get_drag_players(self, primary_player: str) -> List[str]:
@@ -1560,8 +1988,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         if target_zone in self.zones:
             zone = self.zones[target_zone]
             
-            # 找到空闲格子
-            free_cell = self._find_free_cell(target_zone, 0, 0)
+            # 找到空闲格子（竖向优先）
+            free_cell = self._find_first_free_cell(target_zone)
             if free_cell:
                 col, row = free_cell
                 self._occupy_cell(target_zone, col, row, player_name)
@@ -1641,13 +2069,14 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             corner_radius=8,
             border_width=1,
             border_color="#4a5568",
-            height=200
+            height=self._to_ctk_size(self._get_ungroup_single_row_height())
         )
         self.ungroup_frame.pack(fill="x", pady=(5, 0))
         self.ungroup_frame.pack_propagate(False)
         
         # 未分团栏标题栏
         header = ctk.CTkFrame(self.ungroup_frame, fg_color="transparent")
+        self.ungroup_header = header
         header.pack(fill="x", padx=12, pady=(10, 5))
         
         ctk.CTkLabel(
@@ -1721,25 +2150,37 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self.ungroup_canvas.bind("<B1-Motion>", self._on_ungroup_canvas_drag)
         self.ungroup_canvas.bind("<ButtonRelease-1>", self._on_ungroup_canvas_release)
         self.ungroup_canvas.bind("<ButtonPress-3>", lambda e: self._on_floating_canvas_right_click(e, "未分团"))
-        self.ungroup_canvas.bind("<Configure>", lambda e: self._render_ungroup_cards())
+        self.ungroup_canvas.bind("<Configure>", lambda e: self._schedule_ungroup_render())
         
         # 渲染未分团卡片
-        self._render_ungroup_cards()
+        self._schedule_ungroup_render()
     
     def _toggle_ungroup_panel(self):
         """切换未分团区底部面板折叠状态"""
         self._ungroup_collapsed = not self._ungroup_collapsed
         
         if self._ungroup_collapsed:
-            self.ungroup_frame.configure(height=40)
+            self._configure_ctk_height(self.ungroup_frame, 40)
             self.ungroup_canvas.pack_forget()
             self.ungroup_scrollbar.pack_forget()
             self._ungroup_collapse_btn.configure(text="+")
         else:
-            self.ungroup_frame.configure(height=200)
             self.ungroup_scrollbar.pack(side="right", fill="y", padx=(0, 8), pady=(0, 4))
             self.ungroup_canvas.pack(side="left", fill="both", expand=True, padx=8, pady=(0, 4))
             self._ungroup_collapse_btn.configure(text="−")
+            self._schedule_ungroup_render()
+
+    def _schedule_ungroup_render(self):
+        """在布局稳定后渲染未分团栏，避免用到上一帧的宽度。"""
+        if getattr(self, "_ungroup_render_after_id", None):
+            return
+
+        def render_after_layout():
+            self._ungroup_render_after_id = None
+            if hasattr(self, "ungroup_canvas"):
+                self._render_ungroup_cards()
+
+        self._ungroup_render_after_id = self.after_idle(render_after_layout)
     
     def _render_ungroup_cards(self):
         """渲染未分团区的卡片（Canvas 版本）"""
@@ -1755,6 +2196,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self._ungroup_count_label.configure(text=f"{len(ungroup_players)} 人")
         
         if not ungroup_players:
+            if not getattr(self, "_ungroup_collapsed", False):
+                self._configure_ctk_height(self.ungroup_frame, self._get_ungroup_single_row_height(metrics))
             self.ungroup_canvas.create_text(
                 get_px(50) * metrics["scale"], get_px(20) * metrics["scale"],
                 text="所有成员已分团",
@@ -1765,7 +2208,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self.ungroup_canvas.configure(scrollregion=self.ungroup_canvas.bbox("all"))
             return
         
-        # 计算卡片位置（按可视宽度自动换行）
+        # 计算卡片位置（竖向优先，按可视宽度自动换列）
         card_w = metrics["card_w"]
         card_h = metrics["card_h"]
         spacing = metrics["ungroup_spacing"]
@@ -1773,21 +2216,37 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         start_y = metrics["pad_x"]
         canvas_w = self.ungroup_canvas.winfo_width()
         if canvas_w <= 1 and hasattr(self, "ungroup_frame"):
-            canvas_w = self.ungroup_frame.winfo_width()
+            frame_w = self.ungroup_frame.winfo_width()
+            scrollbar_w = self.ungroup_scrollbar.winfo_reqwidth() if hasattr(self, "ungroup_scrollbar") else get_px(16)
+            canvas_w = frame_w - scrollbar_w - get_px(24)
         if canvas_w <= 1:
             canvas_w = get_px(1000)
-
-        content_w = max(card_w, canvas_w - start_x * 2)
-        cards_per_row = max(1, int((content_w + spacing) // (card_w + spacing)))
-        
+        layout = self._calculate_vertical_wrapped_card_layout(
+            len(ungroup_players),
+            canvas_w,
+            card_w,
+            card_h,
+            spacing,
+            start_x,
+        )
+        cards_per_col = int(layout["cards_per_col"])
+        row_count = int(layout["row_count"])
         for idx, player_name in enumerate(ungroup_players):
-            col = idx % cards_per_row
-            row = idx // cards_per_row
+            col = idx // cards_per_col
+            row = idx % cards_per_col
             x = start_x + col * (card_w + spacing)
             y = start_y + row * (card_h + spacing)
             self._draw_ungroup_card_on_canvas(player_name, x, y, card_w, card_h)
 
-        self.ungroup_canvas.configure(scrollregion=self.ungroup_canvas.bbox("all"))
+        bbox = self.ungroup_canvas.bbox("ungroup_card")
+        if bbox:
+            self.ungroup_canvas.configure(scrollregion=bbox)
+
+            if not getattr(self, "_ungroup_collapsed", False):
+                desired_h = self._get_ungroup_rows_height(row_count, metrics)
+                current_h = self.ungroup_frame.winfo_height()
+                if abs(current_h - desired_h) > get_px(3):
+                    self._configure_ctk_height(self.ungroup_frame, desired_h)
     
     def _draw_ungroup_card_on_canvas(self, player_name: str, x: float, y: float, w: float, h: float):
         """在 Canvas 上绘制未分团卡片"""
@@ -1853,15 +2312,16 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 名字文字（黑色描边）
         display_name = self._format_name(player_name)
+        stroke_ids = []
         for dx, dy in [(-stroke_d, -stroke_d), (-stroke_d, stroke_d), (stroke_d, -stroke_d), (stroke_d, stroke_d)]:
-            self.ungroup_canvas.create_text(
+            stroke_ids.append(self.ungroup_canvas.create_text(
                 x + rating_w + pad_x + dx, y + name_h / 2 + dy,
                 text=display_name,
                 fill="#000000",
                 font=("Microsoft YaHei UI", metrics["name_font"], "bold"),
                 anchor="w",
                 tags=("ungroup_card", tag, "name_stroke")
-            )
+            ))
         
         n_text = self.ungroup_canvas.create_text(
             x + rating_w + pad_x, y + name_h / 2,
@@ -1897,8 +2357,14 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "h": h,
             "data_h": data_h,
             "bg": bg_rect,
+            "r_rect": r_rect,
+            "r_text": r_text,
             "n_rect": n_rect,
-            "items": [bg_rect, r_rect, r_text, n_rect, n_text, d_rect, d_text]
+            "n_text": n_text,
+            "n_strokes": stroke_ids,
+            "d_rect": d_rect,
+            "d_text": d_text,
+            "items": [bg_rect, r_rect, r_text, n_rect, *stroke_ids, n_text, d_rect, d_text]
         }
         self._apply_floating_selection_state(self.ungroup_canvas, self._ungroup_canvas_cards, player_name)
     
@@ -1926,6 +2392,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """未分团区 Canvas 拖拽"""
         if hasattr(self, '_ungroup_dragging') and self._ungroup_dragging:
             self._move_drag_preview(event)
+            self._update_floating_drop_preview(event)
         elif getattr(self, "_floating_select_box", None):
             self._update_floating_select_box(event)
         elif self.pending_floating_action:
@@ -1938,6 +2405,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self._ungroup_dragging = None
             
             self._destroy_drag_preview()
+            self._clear_drop_preview()
             moving_players = list(getattr(self, "_floating_drag_players", [player_name]))
             self._floating_drag_players = []
             
@@ -1951,6 +2419,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 else:
                     for moving_player in moving_players:
                         self._set_floating_card_state(self.ungroup_canvas, self._ungroup_canvas_cards, moving_player, "normal")
+                    self._cancel_history_action()
         elif getattr(self, "_floating_select_box", None):
             self._finish_floating_select_box(event)
         elif self.pending_floating_action:
@@ -1960,6 +2429,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """开始拖拽未分团卡片"""
         self._ungroup_dragging = player_name
         self._floating_drag_players = self._get_drag_players(player_name)
+        self._begin_history_action(f"移动 {len(self._floating_drag_players)} 人")
         for moving_player in self._floating_drag_players:
             self._set_floating_card_state(self.ungroup_canvas, self._ungroup_canvas_cards, moving_player, "hidden")
         self._create_multi_drag_preview(
@@ -2059,10 +2529,10 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         )
         self.season_btn.pack(side="left", padx=(0, 4))
 
-        # 平均按钮
+        # 最新场次按钮
         self.latest_btn = ctk.CTkButton(
             row2,
-            text="平均",
+            text="最新",
             command=lambda: self._set_data_mode("latest"),
             fg_color="transparent",
             hover_color="#2a2f3a",
@@ -2138,31 +2608,44 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             font=("Microsoft YaHei UI", 14, "bold")
         ).pack(side="left", padx=(4, 0))
     
+    def _refresh_visibility_buttons(self):
+        """刷新评级/数据显示开关按钮状态。"""
+        if hasattr(self, "rating_btn"):
+            self.rating_btn.configure(text_color="#555555" if self.hide_rating else COLORS["gold"])
+        if hasattr(self, "data_btn"):
+            self.data_btn.configure(text_color="#555555" if self.hide_data else COLORS["gold"])
+
+    def _refresh_data_mode_buttons(self):
+        """刷新数据模式按钮状态。"""
+        if not all(hasattr(self, attr) for attr in ("season_btn", "latest_btn", "attendance_btn")):
+            return
+
+        self.season_btn.configure(
+            text="● 赛季" if self.data_mode == "season" else "赛季",
+            text_color=COLORS["gold"] if self.data_mode == "season" else "#888888",
+        )
+        self.latest_btn.configure(
+            text="● 最新" if self.data_mode == "latest" else "最新",
+            text_color=COLORS["gold"] if self.data_mode == "latest" else "#888888",
+        )
+        self.attendance_btn.configure(
+            text="● 考勤" if self.data_mode == "attendance" else "考勤",
+            text_color=COLORS["gold"] if self.data_mode == "attendance" else "#888888",
+        )
+
     def _set_data_mode(self, mode: str):
         """设置数据模式"""
         if mode == self.data_mode:
             return
 
         self.data_mode = mode
-
-        # 更新按钮样式
-        if mode == "season":
-            self.season_btn.configure(text="● 赛季", text_color=COLORS["gold"])
-            self.latest_btn.configure(text="平均", text_color="#888888")
-            self.attendance_btn.configure(text="考勤", text_color="#888888")
-        elif mode == "latest":
-            self.season_btn.configure(text="赛季", text_color="#888888")
-            self.latest_btn.configure(text="● 平均", text_color=COLORS["gold"])
-            self.attendance_btn.configure(text="考勤", text_color="#888888")
-        else:  # attendance
-            self.season_btn.configure(text="赛季", text_color="#888888")
-            self.latest_btn.configure(text="平均", text_color="#888888")
-            self.attendance_btn.configure(text="● 考勤", text_color=COLORS["gold"])
+        self._refresh_data_mode_buttons()
 
         # 更新数据显示（卡片数据格）
         self._update_data_texts()
         # 更新区域标签（团统计数据）
         self._update_zone_labels()
+        self._auto_save_config()
     
     def _zoom_in(self):
         """放大（缩小索引）"""
@@ -2193,8 +2676,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self._restore_view()
         
         # 刷新悬浮面板
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
     
     def _save_view(self):
         """保存视图位置"""
@@ -2274,14 +2757,23 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             for g in groups:
                 if g not in self.zone_sizes:
                     self.zone_sizes[g] = {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS}
+
+        projected_counts = self._get_projected_zone_player_counts(groups)
+        for group_name, player_count in projected_counts.items():
+            current_size = self.zone_sizes.get(group_name, {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS})
+            cols, rows = self._fit_zone_size_for_player_count(
+                group_name,
+                current_size.get("cols", self.DEFAULT_COLS),
+                current_size.get("rows", self.DEFAULT_ROWS),
+                player_count,
+                current_size,
+            )
+            self.zone_sizes[group_name] = {"cols": cols, "rows": rows}
         
         # 计算区域尺寸（根据格子数）
         def calc_size(zone_name):
             sz = self.zone_sizes.get(zone_name, {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS})
-            margin = get_px(20)
-            w = sz["cols"] * self.CELL_W + margin
-            h = sz["rows"] * self.CELL_H + margin
-            return w, h
+            return self._get_zone_size_for_cells(sz["cols"], sz["rows"])
 
         # 布局参数
         gap = get_px(40)
@@ -2295,9 +2787,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             max_zone_h = max(max_zone_h, h)
         
         if not groups:
-            margin = get_px(20)
-            max_zone_w = self.DEFAULT_COLS * self.CELL_W + margin
-            max_zone_h = self.DEFAULT_ROWS * self.CELL_H + margin
+            max_zone_w, max_zone_h = self._get_zone_size_for_cells(self.DEFAULT_COLS, self.DEFAULT_ROWS)
         
         # 画布中心
         center_x = self.canvas_size / 2
@@ -2338,6 +2828,40 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 default_x = bottom_start_x + idx * (max_zone_w + gap)
                 x, y = get_zone_position(name, default_x, bottom_y, zone_w, zone_h)
                 self._create_zone(name, x, y, zone_w, zone_h)
+
+    def _get_projected_zone_player_counts(self, groups: List[str]) -> Dict[str, int]:
+        """根据当前卡片/成员数据预估各团需要容纳的玩家数。"""
+        group_set = set(groups)
+        counts = {group_name: 0 for group_name in groups}
+
+        saved_groups = {}
+        for saved_group, players_pos in self.saved_positions.items():
+            for player_name in players_pos:
+                saved_groups[player_name] = saved_group
+
+        members = getattr(self.data_service, "active_members", {}) or {}
+        counted = set()
+        for name, member in members.items():
+            saved_group = saved_groups.get(name)
+            if saved_group in group_set:
+                group_name = saved_group
+            elif getattr(member, "group", None) in group_set:
+                group_name = member.group
+            else:
+                group_name = None
+
+            if group_name:
+                counts[group_name] += 1
+                counted.add(name)
+
+        for name, card in self.cards.items():
+            if name in counted:
+                continue
+            group_name = card.get("group")
+            if group_name in group_set:
+                counts[group_name] += 1
+
+        return counts
     
     def _create_zone(self, name: str, x: float, y: float, w: float, h: float):
         """创建单个区域（应用缩放）"""
@@ -2505,6 +3029,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "start_y": start_y,
             "orig_zone": self.zones[zone_name].copy()
         }
+        self._clear_zone_avoid_preview()
+        self._begin_history_action(f"移动团区域 {zone_name}")
         self.canvas.config(cursor="fleur")
     
     def _do_zone_drag(self, zone_name: str, event):
@@ -2528,6 +3054,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         zone = self.zones[zone_name]
         self._move_zone_to(zone_name, new_x, new_y)
+        self._update_zone_avoid_preview(zone_name)
 
     def _move_zone_to(self, zone_name: str, new_x: float, new_y: float):
         """移动区域及其内部卡片到指定坐标。"""
@@ -2662,12 +3189,64 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             radius += step
 
         return x, y
+
+    def _clear_zone_avoid_preview(self):
+        """清理团区域自动避让提示。"""
+        if not self.canvas:
+            self.zone_avoid_preview = None
+            return
+        try:
+            self.canvas.delete("zone_avoid_preview")
+        except tk.TclError:
+            pass
+        self.zone_avoid_preview = None
+
+    def _update_zone_avoid_preview(self, zone_name: str):
+        """拖动团区域时，预告松手后的自动避让位置。"""
+        self._clear_zone_avoid_preview()
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return
+
+        final_x, final_y = self._find_nearest_non_overlapping_zone_position(
+            zone_name,
+            zone["x"],
+            zone["y"],
+            zone["w"],
+            zone["h"],
+        )
+        if abs(final_x - zone["x"]) < 0.5 and abs(final_y - zone["y"]) < 0.5:
+            return
+
+        sx, sy = self._to_screen(final_x, final_y)
+        sw = zone["w"] * self.zoom
+        sh = zone["h"] * self.zoom
+        color = "#ffdd57"
+        rect = self.canvas.create_rectangle(
+            sx, sy, sx + sw, sy + sh,
+            outline=color,
+            width=max(2, int(3 * self.zoom)),
+            dash=(8, 4),
+            tags="zone_avoid_preview"
+        )
+        text = self.canvas.create_text(
+            sx + sw / 2,
+            sy + get_px(14),
+            text="将自动避让",
+            fill=color,
+            font=("Microsoft YaHei UI", max(9, int(12 * self.zoom)), "bold"),
+            tags="zone_avoid_preview"
+        )
+        self.zone_avoid_preview = {"items": [rect, text]}
+        self.canvas.tag_raise("zone_avoid_preview")
     
     def _auto_save_config(self):
         """自动保存当前配置（操作后自动调用）"""
         if not self.active_config_name:
+            self._set_save_status("未保存配置", COLORS["text_muted"])
             return
         if self.active_config_name not in self.sandbox_configs:
+            self._set_save_status("未保存配置", COLORS["text_muted"])
             return
 
         try:
@@ -2676,8 +3255,10 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             # 调用外部自动保存回调（如果设置了）
             if self.auto_save_callback:
                 self.auto_save_callback()
+            self._set_save_status(f"已保存 {datetime.now().strftime('%H:%M:%S')}", "#4ecdc4")
         except Exception as e:
             logger.warning(f"自动保存配置失败: {e}")
+            self._set_save_status("保存失败", "#ff6b6b")
 
     def _end_zone_drag(self, zone_name: str, event):
         """结束区域拖动"""
@@ -2702,10 +3283,12 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             }
 
         self.zone_drag_data = None
+        self._clear_zone_avoid_preview()
         self.canvas.config(cursor="arrow")
 
         # 自动保存
         self._auto_save_config()
+        self._commit_history_action(f"移动团区域 {zone_name}")
     
     def _render_cards(self):
         """渲染卡片"""
@@ -2798,8 +3381,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             for p in remaining_players:
                 name = p["name"]
                 
-                # 找到空闲格子
-                free_cell = self._find_free_cell(group, 0, 0)
+                # 找到空闲格子（竖向优先）
+                free_cell = self._find_first_free_cell(group)
                 if free_cell:
                     col, row = free_cell
                     self._occupy_cell(group, col, row, name)
@@ -2916,6 +3499,9 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         )
         
         # 根据当前设置隐藏
+        if self.hide_rating:
+            canvas.itemconfigure(r_rect, state="hidden")
+            canvas.itemconfigure(r_text, state="hidden")
         if self.hide_data:
             canvas.itemconfigure(d_rect, state="hidden")
             canvas.itemconfigure(d_text, state="hidden")
@@ -2933,6 +3519,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             },
             "tag": tag
         }
+        if name in self.selected:
+            self._apply_card_selection_visual(name)
     
     def _format_name(self, name: str) -> str:
         """格式化显示名称（包含团长和职业标记）"""
@@ -2973,7 +3561,633 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         return name + suffix
     
+    # ==================== 撤销、定位和拖拽反馈 ====================
+
+    def _set_save_status(self, text: str, color: str = None):
+        """更新沙盘内的轻量保存状态。"""
+        label = getattr(self, "save_status_label", None)
+        if label:
+            label.configure(text=text, text_color=color or COLORS["text_muted"])
+
+    def _set_search_status(self, text: str, color: str = None):
+        """更新搜索定位提示。"""
+        label = getattr(self, "search_status_label", None)
+        if label:
+            label.configure(text=text, text_color=color or COLORS["text_muted"])
+
+    def _snapshot_history_layout(self) -> Dict[str, Any]:
+        """捕获用于撤销/重做的布局快照。"""
+        return deepcopy(self.save_layout())
+
+    def _history_layout_changed(self, before: Dict[str, Any], after: Dict[str, Any]) -> bool:
+        """判断布局快照是否发生了用户可见变化。"""
+        keys = (
+            "positions",
+            "zone_positions",
+            "leaders",
+            "marks",
+            "zone_sizes",
+            "player_roles",
+            "zoom_index",
+            "data_mode",
+        )
+        return any(before.get(key) != after.get(key) for key in keys)
+
+    def _push_undo_entry(self, label: str, layout: Dict[str, Any]):
+        """压入撤销栈。"""
+        if self._history_restoring or self._suspend_history_capture:
+            return
+        self.undo_stack.append({"label": label, "layout": deepcopy(layout)})
+        if len(self.undo_stack) > self._history_limit:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def _record_undo_state(self, label: str):
+        """在直接修改前记录撤销点。"""
+        if self._history_restoring or self._suspend_history_capture:
+            return
+        self._push_undo_entry(label, self._snapshot_history_layout())
+
+    def _begin_history_action(self, label: str) -> bool:
+        """开始一次可能跨越拖动过程的历史动作。"""
+        if self._history_restoring or self._suspend_history_capture:
+            return False
+        if self._pending_history_action:
+            return False
+        self._pending_history_action = {
+            "label": label,
+            "layout": self._snapshot_history_layout()
+        }
+        return True
+
+    def _commit_history_action(self, label: str = None):
+        """提交拖动类历史动作。"""
+        action = self._pending_history_action
+        self._pending_history_action = None
+        if not action:
+            return
+        current = self._snapshot_history_layout()
+        if self._history_layout_changed(action["layout"], current):
+            self._push_undo_entry(label or action["label"], action["layout"])
+
+    def _cancel_history_action(self):
+        """取消尚未提交的历史动作。"""
+        self._pending_history_action = None
+
+    def _restore_history_layout(self, layout: Dict[str, Any]):
+        """恢复撤销/重做快照并刷新界面。"""
+        self._history_restoring = True
+        try:
+            self._clear_drop_preview()
+            self._clear_zone_avoid_preview()
+            self._destroy_drag_preview()
+            self._clear_drag_count_hint()
+            self.drag_data = None
+            self.pending_canvas_action = None
+            self.pending_floating_action = None
+            self.select_box = None
+            self.load_layout(deepcopy(layout))
+            self._save_positions_realtime()
+            self._schedule_leave_render()
+            self._schedule_ungroup_render()
+            self._rebuild_occupancy_from_cards()
+            self._update_zone_labels()
+            self._auto_save_config()
+        finally:
+            self._history_restoring = False
+
+    def _shortcut_should_target_sandbox(self, event) -> bool:
+        """全局快捷键只在沙盘可见且焦点不在输入框时生效。"""
+        if not self.winfo_ismapped():
+            return False
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, tk.Entry):
+            return False
+        return True
+
+    def _undo(self, event=None):
+        """Ctrl+Z 撤销上一次沙盘操作。"""
+        if event is not None and not self._shortcut_should_target_sandbox(event):
+            return None
+        if not self.undo_stack:
+            self._set_save_status("没有可撤销操作", COLORS["text_muted"])
+            return "break"
+
+        current = self._snapshot_history_layout()
+        entry = self.undo_stack.pop()
+        self.redo_stack.append({"label": entry["label"], "layout": current})
+        self._restore_history_layout(entry["layout"])
+        self._set_save_status(f"已撤销：{entry['label']}", COLORS["warning"])
+        return "break"
+
+    def _redo(self, event=None):
+        """Ctrl+Y / Ctrl+Shift+Z 重做。"""
+        if event is not None and not self._shortcut_should_target_sandbox(event):
+            return None
+        if not self.redo_stack:
+            self._set_save_status("没有可重做操作", COLORS["text_muted"])
+            return "break"
+
+        current = self._snapshot_history_layout()
+        entry = self.redo_stack.pop()
+        self.undo_stack.append({"label": entry["label"], "layout": current})
+        self._restore_history_layout(entry["layout"])
+        self._set_save_status(f"已重做：{entry['label']}", COLORS["gold"])
+        return "break"
+
+    def _screen_to_logical_on_canvas(self, screen_x: int, screen_y: int) -> Optional[Tuple[float, float]]:
+        """把屏幕坐标转换为沙盘逻辑坐标。"""
+        if not self.canvas:
+            return None
+        canvas_x = self.canvas.winfo_rootx()
+        canvas_y = self.canvas.winfo_rooty()
+        canvas_w = self.canvas.winfo_width()
+        canvas_h = self.canvas.winfo_height()
+        if not (canvas_x <= screen_x <= canvas_x + canvas_w and canvas_y <= screen_y <= canvas_y + canvas_h):
+            return None
+        raw_cx = self.canvas.canvasx(screen_x - canvas_x)
+        raw_cy = self.canvas.canvasy(screen_y - canvas_y)
+        return self._to_logical(raw_cx, raw_cy)
+
+    def _get_zone_at_logical(self, cx: float, cy: float) -> Optional[str]:
+        """查找逻辑坐标所在的团区域。"""
+        for name, zone in self.zones.items():
+            if zone["x"] <= cx <= zone["x"] + zone["w"] and zone["y"] <= cy <= zone["y"] + zone["h"]:
+                return name
+        return None
+
+    def _get_drop_target_info(self, screen_x: int, screen_y: int) -> Optional[Dict[str, Any]]:
+        """获取屏幕坐标对应的主画布落点信息。"""
+        logical = self._screen_to_logical_on_canvas(screen_x, screen_y)
+        if not logical:
+            return None
+        cx, cy = logical
+        zone_name = self._get_zone_at_logical(cx, cy)
+        if not zone_name:
+            return None
+        return {"zone": zone_name, "x": cx, "y": cy}
+
+    def _find_preview_cell(
+        self,
+        zone_name: str,
+        preferred_col: int,
+        preferred_row: int,
+        used_cells: Set[Tuple[int, int]],
+        excluded_players: Set[str],
+    ) -> Optional[Tuple[int, int, bool]]:
+        """按当前占用情况计算预览落点。"""
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return None
+        max_cols, max_rows = self._get_zone_max_cells(zone)
+        preferred_col = min(max(0, preferred_col), max_cols - 1)
+        preferred_row = min(max(0, preferred_row), max_rows - 1)
+
+        def available(col: int, row: int) -> bool:
+            if (col, row) in used_cells:
+                return False
+            occupant = self._get_cell_occupant(zone_name, col, row)
+            return not occupant or occupant in excluded_players
+
+        if available(preferred_col, preferred_row):
+            return preferred_col, preferred_row, False
+
+        for distance in range(1, max(max_cols, max_rows) + 1):
+            for dc in range(-distance, distance + 1):
+                for dr in range(-distance, distance + 1):
+                    if abs(dc) != distance and abs(dr) != distance:
+                        continue
+                    col = preferred_col + dc
+                    row = preferred_row + dr
+                    if 0 <= col < max_cols and 0 <= row < max_rows and available(col, row):
+                        return col, row, True
+        return None
+
+    def _calculate_drop_plan(
+        self,
+        players: List[str],
+        target_zone: str,
+        pointer: Tuple[float, float] = None,
+        from_floating: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """计算拖拽松手后会落入的格子。"""
+        zone = self.zones.get(target_zone)
+        if not zone:
+            return None
+
+        players = [player for player in players if player in self.cards]
+        if not players:
+            return None
+
+        excluded_players = set(players)
+        used_cells: Set[Tuple[int, int]] = set()
+        placements = []
+        adjusted = False
+        swap_player = None
+        overflow = 0
+
+        if len(players) == 1 and not from_floating:
+            player = players[0]
+            card = self.cards.get(player)
+            if not card:
+                return None
+            col, row = self._pos_to_cell(zone, card["x"], card["y"])
+            max_cols, max_rows = self._get_zone_max_cells(zone)
+            col = min(max(0, col), max_cols - 1)
+            row = min(max(0, row), max_rows - 1)
+            occupant = self._get_cell_occupant(target_zone, col, row)
+            if occupant and occupant != player:
+                swap_player = occupant
+            placements.append({"player": player, "col": col, "row": row, "adjusted": False})
+        else:
+            pointer_cell = self._pos_to_cell(zone, pointer[0], pointer[1]) if pointer else None
+
+            for index, player in enumerate(players):
+                card = self.cards.get(player)
+                if not card:
+                    continue
+                if from_floating and pointer_cell:
+                    preferred_col, preferred_row = pointer_cell
+                else:
+                    preferred_col, preferred_row = self._pos_to_cell(zone, card["x"], card["y"])
+
+                result = self._find_preview_cell(
+                    target_zone,
+                    preferred_col,
+                    preferred_row,
+                    used_cells,
+                    excluded_players,
+                )
+                if not result:
+                    overflow += 1
+                    continue
+                col, row, was_adjusted = result
+                used_cells.add((col, row))
+                adjusted = adjusted or was_adjusted
+                placements.append({
+                    "player": player,
+                    "col": col,
+                    "row": row,
+                    "adjusted": was_adjusted,
+                    "order": index,
+                })
+
+        return {
+            "zone": target_zone,
+            "placements": placements,
+            "adjusted": adjusted,
+            "swap_player": swap_player,
+            "overflow": overflow,
+        }
+
+    def _draw_drop_preview(self, plan: Optional[Dict[str, Any]]):
+        """绘制拖拽目标团和目标格子预览。"""
+        self._clear_drop_preview()
+        if not plan:
+            return
+
+        zone_name = plan["zone"]
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return
+
+        sx, sy = self._to_screen(zone["x"], zone["y"])
+        sw = zone["w"] * self.zoom
+        sh = zone["h"] * self.zoom
+        items = []
+        color = "#ffdd57" if plan.get("adjusted") else "#4ecdc4"
+        if plan.get("swap_player"):
+            color = COLORS["gold"]
+        if plan.get("overflow"):
+            color = "#ff6b6b"
+
+        items.append(self.canvas.create_rectangle(
+            sx, sy, sx + sw, sy + sh,
+            outline=color,
+            width=max(2, int(3 * self.zoom)),
+            dash=(8, 4),
+            tags="drop_preview"
+        ))
+
+        card_w, card_h, _gap_x, _gap_y = self._get_cell_dimensions()
+        for placement in plan["placements"]:
+            x, y = self._cell_to_pos(zone, placement["col"], placement["row"])
+            cell_sx, cell_sy = self._to_screen(x, y)
+            cell_color = "#ffdd57" if placement.get("adjusted") else "#4ecdc4"
+            if plan.get("swap_player"):
+                cell_color = COLORS["gold"]
+            dash = (4, 2) if placement.get("adjusted") else ()
+            items.append(self.canvas.create_rectangle(
+                cell_sx, cell_sy,
+                cell_sx + card_w * self.zoom,
+                cell_sy + card_h * self.zoom,
+                outline=cell_color,
+                width=max(2, int(2 * self.zoom)),
+                dash=dash,
+                tags="drop_preview"
+            ))
+
+        if plan.get("overflow"):
+            text = f"容量不足：{plan['overflow']} 人"
+        elif plan.get("swap_player"):
+            text = f"将交换：{plan['swap_player']}"
+        elif plan.get("adjusted"):
+            text = "将自动避让"
+        else:
+            text = f"{zone_name} 落点"
+
+        text_item = self.canvas.create_text(
+            sx + sw / 2,
+            sy + get_px(14),
+            text=text,
+            fill=color,
+            font=("Microsoft YaHei UI", max(9, int(12 * self.zoom)), "bold"),
+            tags="drop_preview"
+        )
+        bbox = self.canvas.bbox(text_item)
+        if bbox:
+            bg = self.canvas.create_rectangle(
+                bbox[0] - get_px(6), bbox[1] - get_px(3),
+                bbox[2] + get_px(6), bbox[3] + get_px(3),
+                fill="#1a1d22",
+                outline=color,
+                width=1,
+                tags="drop_preview"
+            )
+            self.canvas.tag_raise(text_item, bg)
+            items.extend([bg, text_item])
+        else:
+            items.append(text_item)
+
+        self.drop_preview = {"zone": zone_name, "items": items}
+        self.canvas.tag_raise("drop_preview")
+
+    def _clear_drop_preview(self):
+        """清理拖拽落点预览。"""
+        if not self.canvas:
+            self.drop_preview = None
+            return
+        try:
+            self.canvas.delete("drop_preview")
+        except tk.TclError:
+            pass
+        self.drop_preview = None
+
+    def _update_canvas_drop_preview(self, event):
+        """更新主画布内部拖拽落点预览。"""
+        if not self.drag_data:
+            self._clear_drop_preview()
+            return
+        if self._is_over_leave_sidebar(event.x_root, event.y_root) or self._is_over_ungroup_panel(event.x_root, event.y_root):
+            self._clear_drop_preview()
+            return
+
+        target_info = self._get_drop_target_info(event.x_root, event.y_root)
+        if not target_info:
+            self._clear_drop_preview()
+            return
+        plan = self._calculate_drop_plan(list(self.selected), target_info["zone"])
+        self._draw_drop_preview(plan)
+
+    def _update_floating_drop_preview(self, event):
+        """更新从请假/未分团栏拖到主画布时的落点预览。"""
+        moving_players = list(getattr(self, "_floating_drag_players", []))
+        if not moving_players:
+            self._clear_drop_preview()
+            return
+        target_info = self._get_drop_target_info(event.x_root, event.y_root)
+        if not target_info:
+            self._clear_drop_preview()
+            return
+        plan = self._calculate_drop_plan(
+            moving_players,
+            target_info["zone"],
+            pointer=(target_info["x"], target_info["y"]),
+            from_floating=True,
+        )
+        self._draw_drop_preview(plan)
+
+    def _search_player(self, event=None):
+        """搜索玩家并定位到所在区域。"""
+        query = self.search_var.get().strip()
+        if not query:
+            self._search_last_query = ""
+            self._search_matches = []
+            self._search_index = -1
+            self._set_search_status("")
+            return "break" if event else None
+
+        query_key = query.casefold()
+        names = list(self.cards.keys()) or list(self.data_service.active_members.keys())
+        exact = [name for name in names if name.casefold() == query_key]
+        matches = exact or [name for name in names if query_key in name.casefold()]
+        if not matches:
+            self._search_last_query = query_key
+            self._search_matches = []
+            self._search_index = -1
+            self._set_search_status("未找到", "#ff6b6b")
+            return "break" if event else None
+
+        if query_key == self._search_last_query and matches == self._search_matches:
+            self._search_index = (self._search_index + 1) % len(matches)
+        else:
+            self._search_last_query = query_key
+            self._search_matches = matches
+            self._search_index = 0
+
+        player = matches[self._search_index]
+        card = self.cards.get(player)
+        if not card:
+            self._set_search_status("未加载", "#ff6b6b")
+            return "break" if event else None
+
+        self._clear_selection()
+        self._select(player)
+        group = card.get("group")
+        prefix = f"{self._search_index + 1}/{len(matches)} " if len(matches) > 1 else ""
+        if group in self.zones:
+            self._center_canvas_on_player(player)
+            self._highlight_canvas_player(player)
+            self._set_search_status(f"{prefix}{group}", COLORS["gold"])
+        elif group in self.DEFAULT_ZONES:
+            self._focus_floating_player(group, player)
+            self._set_search_status(f"{prefix}{group}", COLORS["gold"])
+        else:
+            self._set_search_status(f"{prefix}已选中", COLORS["gold"])
+        return "break" if event else None
+
+    def _center_canvas_on_player(self, player: str):
+        """把主画布滚动到玩家附近。"""
+        card = self.cards.get(player)
+        if not card or not self.canvas:
+            return
+        canvas_w = self.canvas.winfo_width() or 800
+        canvas_h = self.canvas.winfo_height() or 600
+        card_w = (self.CARD_W + self.RATING_W) * self.zoom
+        card_h = (self.CARD_H + self.DATA_H + get_px(4)) * self.zoom
+        center_x = card["x"] * self.zoom + card_w / 2
+        center_y = card["y"] * self.zoom + card_h / 2
+        region = max(1, self.canvas_size * self.zoom)
+        self.canvas.xview_moveto(max(0, min(1, (center_x - canvas_w / 2) / region)))
+        self.canvas.yview_moveto(max(0, min(1, (center_y - canvas_h / 2) / region)))
+
+    def _highlight_canvas_player(self, player: str):
+        """短暂高亮主画布中的玩家。"""
+        self.canvas.delete("search_highlight")
+        card = self.cards.get(player)
+        if not card:
+            return
+        card_w = self.CARD_W + self.RATING_W
+        card_h = self.CARD_H + self.DATA_H + get_px(4)
+        sx, sy = self._to_screen(card["x"], card["y"])
+        pad = get_px(8)
+        glow_pad = get_px(14)
+        x1 = sx - pad
+        y1 = sy - pad
+        x2 = sx + card_w * self.zoom + pad
+        y2 = sy + card_h * self.zoom + pad
+        self.canvas.create_rectangle(
+            sx - glow_pad, sy - glow_pad,
+            sx + card_w * self.zoom + glow_pad,
+            sy + card_h * self.zoom + glow_pad,
+            outline=COLORS["gold"],
+            width=max(4, int(5 * self.zoom)),
+            tags="search_highlight"
+        )
+        self.canvas.create_rectangle(
+            x1, y1, x2, y2,
+            outline="#4ecdc4",
+            width=max(3, int(4 * self.zoom)),
+            dash=(6, 3),
+            tags="search_highlight"
+        )
+        label_text = f"定位：{player}"
+        label = self.canvas.create_text(
+            x1,
+            max(get_px(12), y1 - get_px(14)),
+            text=label_text,
+            fill="#111827",
+            font=("Microsoft YaHei UI", max(10, int(12 * self.zoom)), "bold"),
+            anchor="w",
+            tags="search_highlight"
+        )
+        bbox = self.canvas.bbox(label)
+        if bbox:
+            bg = self.canvas.create_rectangle(
+                bbox[0] - get_px(6), bbox[1] - get_px(3),
+                bbox[2] + get_px(6), bbox[3] + get_px(3),
+                fill=COLORS["gold"],
+                outline="#111827",
+                width=1,
+                tags="search_highlight"
+            )
+            self.canvas.tag_raise(label, bg)
+        self.canvas.tag_raise("search_highlight")
+        self.after(2600, lambda: self.canvas.delete("search_highlight"))
+
+    def _focus_floating_player(self, zone_name: str, player: str):
+        """展开并滚动请假/未分团栏到指定玩家。"""
+        if zone_name == self.DEFAULT_ZONES[1] and getattr(self, "_leave_collapsed", False):
+            self._toggle_leave_sidebar()
+        if zone_name == self.DEFAULT_ZONES[0] and getattr(self, "_ungroup_collapsed", False):
+            self._toggle_ungroup_panel()
+
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
+        self.after(20, lambda: self._scroll_floating_player_into_view(zone_name, player))
+
+    def _scroll_floating_player_into_view(self, zone_name: str, player: str):
+        """滚动浮动栏并短暂高亮玩家。"""
+        canvas, card_map = self._get_floating_context(zone_name)
+        if not canvas:
+            return
+        card_info = card_map.get(player)
+        if not card_info:
+            return
+        self.update_idletasks()
+        bbox = canvas.bbox("all")
+        if bbox:
+            total_h = max(1, bbox[3] - bbox[1])
+            view_h = canvas.winfo_height() or total_h
+            target = (card_info["y"] - view_h / 2) / total_h
+            canvas.yview_moveto(max(0, min(1, target)))
+
+        canvas.delete("search_highlight")
+        pad = get_px(8)
+        glow_pad = get_px(13)
+        x1 = card_info["x"] - pad
+        y1 = card_info["y"] - pad
+        x2 = card_info["x"] + card_info["w"] + pad
+        y2 = card_info["y"] + card_info["h"] + pad
+        canvas.create_rectangle(
+            card_info["x"] - glow_pad,
+            card_info["y"] - glow_pad,
+            card_info["x"] + card_info["w"] + glow_pad,
+            card_info["y"] + card_info["h"] + glow_pad,
+            outline=COLORS["gold"],
+            width=4,
+            tags="search_highlight"
+        )
+        canvas.create_rectangle(
+            x1, y1, x2, y2,
+            outline="#4ecdc4",
+            width=3,
+            dash=(6, 3),
+            tags="search_highlight"
+        )
+        label = canvas.create_text(
+            x1,
+            max(get_px(12), y1 - get_px(14)),
+            text=f"定位：{player}",
+            fill="#111827",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            anchor="w",
+            tags="search_highlight"
+        )
+        bbox = canvas.bbox(label)
+        if bbox:
+            bg = canvas.create_rectangle(
+                bbox[0] - get_px(6), bbox[1] - get_px(3),
+                bbox[2] + get_px(6), bbox[3] + get_px(3),
+                fill=COLORS["gold"],
+                outline="#111827",
+                width=1,
+                tags="search_highlight"
+            )
+            canvas.tag_raise(label, bg)
+        canvas.tag_raise("search_highlight")
+        self.after(2600, lambda: canvas.delete("search_highlight"))
+
     # ==================== 事件处理 ====================
+
+    def _get_canvas_tags_at(self, raw_x: float, raw_y: float, tolerance: int = None) -> List[str]:
+        """获取鼠标实际命中的画布标签，避免空白处吸附到最近元素。"""
+        if not self.canvas:
+            return []
+
+        hit_pad = get_px(2) if tolerance is None else tolerance
+        items = self.canvas.find_overlapping(
+            raw_x - hit_pad,
+            raw_y - hit_pad,
+            raw_x + hit_pad,
+            raw_y + hit_pad,
+        )
+        tags = []
+        for item_id in reversed(items):
+            try:
+                if self.canvas.itemcget(item_id, "state") == "hidden":
+                    continue
+                tags.extend(self.canvas.gettags(item_id))
+            except tk.TclError:
+                continue
+        return tags
+
+    def _find_canvas_card_at(self, raw_x: float, raw_y: float) -> Optional[str]:
+        """返回鼠标实际命中的卡片玩家名。"""
+        for tag in self._get_canvas_tags_at(raw_x, raw_y):
+            if tag.startswith("card:"):
+                return tag.split(":", 1)[1]
+        return None
     
     def _on_left_down(self, event):
         """左键按下"""
@@ -2985,29 +4199,22 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         # 转换为逻辑坐标（考虑缩放）
         cx, cy = self._to_logical(raw_cx, raw_cy)
         
-        # 检查是否点击了特殊元素（区域标签、手柄等）
-        # 注意：find_closest 仍然使用屏幕坐标，所以我们需要用原始坐标
-        item = self.canvas.find_closest(raw_cx, raw_cy)
-        if item:
-            tags = self.canvas.gettags(item)
-            # 检查是否是区域标签或手柄（由专门的事件处理）
-            for t in tags:
-                if t.startswith("label:") or t.startswith("handle:"):
-                    return  # 由专门的事件处理，不启动框选
-            
-            # 检查是否点击了卡片
-            for t in tags:
-                if t.startswith("card:"):
-                    player = t.split(":", 1)[1]
-                    self.pending_canvas_action = {
-                        "kind": "card",
-                        "player": player,
-                        "state": event.state,
-                        "start_x": cx,
-                        "start_y": cy,
-                        "event": event,
-                    }
-                    return
+        tags = self._get_canvas_tags_at(raw_cx, raw_cy)
+        for t in tags:
+            if t.startswith("label:") or t.startswith("handle:"):
+                return  # 由专门的事件处理，不启动框选
+
+        player = self._find_canvas_card_at(raw_cx, raw_cy)
+        if player:
+            self.pending_canvas_action = {
+                "kind": "card",
+                "player": player,
+                "state": event.state,
+                "start_x": cx,
+                "start_y": cy,
+                "event": event,
+            }
+            return
         
         self.pending_canvas_action = {
             "kind": "select",
@@ -3026,6 +4233,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         if self.drag_data:
             self._do_drag(cx, cy)
             self._update_canvas_drag_preview(event)
+            self._update_canvas_drop_preview(event)
+            self._update_canvas_drag_count_hint(event)
         elif self.select_box:
             self._update_select_box(cx, cy)
         elif self.pending_canvas_action:
@@ -3051,17 +4260,13 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         raw_cx = self.canvas.canvasx(event.x)
         raw_cy = self.canvas.canvasy(event.y)
         
-        item = self.canvas.find_closest(raw_cx, raw_cy)
-        if item:
-            tags = self.canvas.gettags(item)
-            for t in tags:
-                if t.startswith("card:"):
-                    player = t.split(":", 1)[1]
-                    if player in self.selected:
-                        self._deselect(player)
-                    else:
-                        self._select(player)
-                    return
+        player = self._find_canvas_card_at(raw_cx, raw_cy)
+        if player:
+            if player in self.selected:
+                self._deselect(player)
+            else:
+                self._select(player)
+            return
 
     def _maybe_start_pending_canvas_action(self, event, cx: float, cy: float):
         """根据鼠标移动距离启动主画布拖拽或框选。"""
@@ -3082,6 +4287,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self._start_drag(player, action["start_x"], action["start_y"], action["event"])
             self._do_drag(cx, cy)
             self._update_canvas_drag_preview(event)
+            self._update_canvas_drop_preview(event)
+            self._update_canvas_drag_count_hint(event)
         else:
             self._start_canvas_select_box(action["start_x"], action["start_y"], action["state"])
             self._update_select_box(cx, cy)
@@ -3132,14 +4339,10 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         raw_cy = self.canvas.canvasy(event.y)
         
         # 检查是否点击了卡片
-        item = self.canvas.find_closest(raw_cx, raw_cy)
-        if item:
-            tags = self.canvas.gettags(item)
-            for t in tags:
-                if t.startswith("card:"):
-                    player = t.split(":", 1)[1]
-                    self._show_card_menu(event, player)
-                    return
+        player = self._find_canvas_card_at(raw_cx, raw_cy)
+        if player:
+            self._show_card_menu(event, player)
+            return
         
         # 否则开始平移
         self.pan_data = {"x": event.x, "y": event.y}
@@ -3203,35 +4406,45 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 self._auto_align_zone(name)
                 return
     
+    def _get_wheel_units(self, event) -> int:
+        """把不同平台的滚轮事件转换成滚动单位。"""
+        if hasattr(event, "delta") and event.delta:
+            units = int(-event.delta / 120)
+            if units == 0:
+                units = -1 if event.delta > 0 else 1
+            return units * 3
+        if getattr(event, "num", None) == 4:
+            return -3
+        if getattr(event, "num", None) == 5:
+            return 3
+        return 0
+
     def _on_mousewheel(self, event):
-        """滚轮缩放"""
-        # 判断滚轮方向
-        if hasattr(event, 'delta'):
-            # Windows
-            if event.delta > 0:
-                # 向上滚动，放大
-                new_index = self.zoom_index - 1
-            else:
-                # 向下滚动，缩小
-                new_index = self.zoom_index + 1
-        else:
-            # Linux/Unix (Button-4 放大, Button-5 缩小)
-            if event.num == 4:
-                new_index = self.zoom_index - 1
-            else:
-                new_index = self.zoom_index + 1
-        
-        # 限制范围
-        new_index = max(0, min(len(self.ZOOM_LEVELS) - 1, new_index))
-        
-        # 如果缩放级别变化，应用新缩放
-        if new_index != self.zoom_index:
-            self._set_zoom(new_index)
+        """普通滚轮滚动画布；Ctrl+滚轮交给缩放处理。"""
+        if event.state & 0x4:
+            return self._on_zoom_wheel(event)
+        if event.state & 0x1:
+            return self._on_shift_mousewheel(event)
+
+        units = self._get_wheel_units(event)
+        if units:
+            self.canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _on_shift_mousewheel(self, event):
+        """Shift+滚轮横向滚动画布。"""
+        if event.state & 0x4:
+            return self._on_zoom_wheel(event)
+
+        units = self._get_wheel_units(event)
+        if units:
+            self.canvas.xview_scroll(units, "units")
+        return "break"
     
     def _on_zoom_wheel(self, event):
         """Ctrl+滚轮 缩放"""
         # 判断滚轮方向
-        if hasattr(event, 'delta'):
+        if hasattr(event, "delta") and event.delta:
             # Windows
             if event.delta > 0:
                 # 向上滚动，放大
@@ -3241,7 +4454,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
                 new_index = self.zoom_index + 1
         else:
             # Linux/Unix (Button-4 放大, Button-5 缩小)
-            if event.num == 4:
+            if getattr(event, "num", None) == 4:
                 new_index = self.zoom_index - 1
             else:
                 new_index = self.zoom_index + 1
@@ -3252,6 +4465,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         # 如果缩放级别变化，应用新缩放
         if new_index != self.zoom_index:
             self._set_zoom(new_index)
+        return "break"
     
     # ==================== 拖拽逻辑 ====================
     
@@ -3285,6 +4499,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "offsets": offsets,
             "start_group": card["group"]
         }
+        self._begin_history_action(f"移动 {len(self.selected)} 人")
         
         # 提升所有选中卡片
         for name in self.selected:
@@ -3321,6 +4536,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         """结束拖拽（使用严格占用系统）- 目标被占用时返回原位"""
         if not self.drag_data:
             return
+        self._clear_drop_preview()
+        self._clear_drag_count_hint()
 
         if screen_x is not None and screen_y is not None:
             floating_target = None
@@ -3364,6 +4581,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             card = self.cards.get(player)
             if not card:
                 self.drag_data = None
+                self._cancel_history_action()
                 return
             
             orig = original_positions.get(player, {})
@@ -3532,6 +4750,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         # 自动保存
         self._auto_save_config()
+        self._commit_history_action()
     
     def _return_to_original(self, player: str, orig: dict, card: dict):
         """返回原位置（检查原位置是否可用）"""
@@ -3606,8 +4825,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self._hide_card(player)
         
         # 更新悬浮面板
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
     
     def _hide_card(self, player: str):
         """隐藏卡片（用于不在画布上显示的区域）"""
@@ -3800,6 +5019,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
     
     def _set_player_role(self, player: str, role: str):
         """设置玩家职业"""
+        self._record_undo_state("设置职业")
         if role:
             self.player_roles[player] = role
         elif player in self.player_roles:
@@ -3807,8 +5027,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 更新卡片显示
         self._update_card_display(player)
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         # 更新区域标签（检查缺少职业）
         self._update_zone_labels()
 
@@ -3817,6 +5037,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
     
     def _clear_player_role(self, player: str, group: str):
         """清除玩家的职业和团长设置"""
+        self._record_undo_state("清除标记")
         # 清除职业
         if player in self.player_roles:
             del self.player_roles[player]
@@ -3826,8 +5047,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 更新显示
         self._update_card_display(player)
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         self._update_zone_labels()
 
         # 自动保存
@@ -3835,6 +5056,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
     
     def _toggle_leader(self, player: str, group: str):
         """切换团长"""
+        self._record_undo_state("切换团长")
         if self.group_leaders.get(group) == player:
             del self.group_leaders[group]
         else:
@@ -3842,8 +5064,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 更新卡片显示
         self._update_card_display(player)
-        self._render_leave_cards()
-        self._render_ungroup_cards()
+        self._schedule_leave_render()
+        self._schedule_ungroup_render()
         self._update_zone_labels()
 
         # 自动保存
@@ -3928,10 +5150,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             return
         
         self.selected.add(player)
-        card = self.cards[player]
-        n_rect = card.get("items", {}).get("n_rect")
-        if n_rect:
-            self.canvas.itemconfigure(n_rect, outline=COLORS["gold"], width=2)
+        self._apply_card_selection_visual(player)
         self._refresh_floating_selection_states()
     
     def _deselect(self, player: str):
@@ -3940,11 +5159,100 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             return
         
         self.selected.discard(player)
-        card = self.cards[player]
-        n_rect = card.get("items", {}).get("n_rect")
-        if n_rect:
-            self.canvas.itemconfigure(n_rect, outline="#3a3f4a", width=1)
+        self._remove_card_selection_visual(player)
         self._refresh_floating_selection_states()
+
+    def _apply_card_selection_visual(self, player: str):
+        """给主画布卡片添加更明显的选中高亮和上浮阴影。"""
+        card = self.cards.get(player)
+        if not card or not self.canvas:
+            return
+
+        items = card.get("items") or {}
+        if not items.get("n_rect"):
+            return
+
+        for key in ("r_rect", "n_rect", "d_rect"):
+            item_id = items.get(key)
+            if item_id:
+                self.canvas.itemconfigure(item_id, outline=COLORS["gold"], width=2)
+
+        visuals = items.get("selection_visuals")
+        if not visuals:
+            tag = card.get("tag", f"card:{player}")
+            visual_tags = ("card", tag, "selection_visual")
+            visuals = {
+                "overlay_top": self.canvas.create_rectangle(0, 0, 0, 0, fill=COLORS["gold"], outline="", stipple="gray25", tags=visual_tags),
+                "overlay_data": self.canvas.create_rectangle(0, 0, 0, 0, fill=COLORS["gold"], outline="", stipple="gray25", tags=visual_tags),
+                "outline": self.canvas.create_rectangle(0, 0, 0, 0, fill="", outline=COLORS["gold"], width=max(2, int(3 * self.zoom)), tags=visual_tags),
+            }
+            items["selection_visuals"] = visuals
+
+        self._update_card_selection_visual(player)
+
+    def _remove_card_selection_visual(self, player: str):
+        """移除主画布卡片的选中高亮。"""
+        card = self.cards.get(player)
+        if not card or not self.canvas:
+            return
+
+        items = card.get("items") or {}
+        for item_id in (items.get("r_rect"), items.get("n_rect")):
+            if item_id:
+                self.canvas.itemconfigure(item_id, outline="#3a3f4a", width=1)
+        if items.get("d_rect"):
+            self.canvas.itemconfigure(items["d_rect"], outline="#2a2f3a", width=1)
+
+        visuals = items.pop("selection_visuals", None)
+        if visuals:
+            for item_id in visuals.values():
+                self.canvas.delete(item_id)
+
+    def _update_card_selection_visual(self, player: str):
+        """同步选中高亮位置。"""
+        card = self.cards.get(player)
+        if not card or not self.canvas:
+            return
+
+        items = card.get("items") or {}
+        visuals = items.get("selection_visuals")
+        if not visuals:
+            return
+
+        sx, sy = self._to_screen(card["x"], card["y"])
+        top_w = (self.RATING_W + self.CARD_W) * self.zoom
+        top_h = self.CARD_H * self.zoom
+        data_y = sy + top_h + 1 * self.zoom
+        data_h = self.DATA_H * self.zoom
+        pad = max(1, int(2 * self.zoom))
+
+        self.canvas.coords(visuals["overlay_top"], sx, sy, sx + top_w, sy + top_h)
+
+        if items.get("d_rect") and not self.hide_data:
+            self.canvas.itemconfigure(visuals["overlay_data"], state="normal")
+            self.canvas.coords(visuals["overlay_data"], sx, data_y, sx + top_w, data_y + data_h)
+            outline_bottom = data_y + data_h
+        else:
+            self.canvas.itemconfigure(visuals["overlay_data"], state="hidden")
+            outline_bottom = sy + top_h
+
+        self.canvas.coords(visuals["outline"], sx - pad, sy - pad, sx + top_w + pad, outline_bottom + pad)
+        self.canvas.itemconfigure(visuals["outline"], width=max(2, int(3 * self.zoom)))
+
+        for key in ("overlay_top", "overlay_data"):
+            self.canvas.tag_raise(visuals[key])
+
+        for text_key in ("r_text", "n_text", "d_text"):
+            text_id = items.get(text_key)
+            if text_id:
+                for key in ("overlay_top", "overlay_data"):
+                    self.canvas.tag_lower(visuals[key], text_id)
+
+        for stroke_id in items.get("n_strokes", []):
+            for key in ("overlay_top", "overlay_data"):
+                self.canvas.tag_lower(visuals[key], stroke_id)
+
+        self.canvas.tag_raise(visuals["outline"])
     
     def _clear_selection(self):
         """清除所有选择"""
@@ -4019,7 +5327,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             if overlap_x2 > overlap_x1 and overlap_y2 > overlap_y1:
                 overlap_area = (overlap_x2 - overlap_x1) * (overlap_y2 - overlap_y1)
                 card_area = card_info["w"] * card_info["h"]
-                if overlap_area >= card_area * 0.3:
+                if overlap_area >= card_area * self.SELECT_OVERLAP_RATIO:
                     self._select(player_name)
 
         box["canvas"].delete(box["rect"])
@@ -4058,8 +5366,10 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         card_w = self.CARD_W + self.RATING_W
         card_h = self.CARD_H + self.DATA_H + 4
         
-        # 选中卡片：卡片左上角在框内，或重叠面积超过30%
+        # 选中卡片：卡片左上角在框内，或重叠面积超过阈值
         for name, card in self.cards.items():
+            if card.get("group") not in self.zones:
+                continue
             card_x1 = card["x"]
             card_y1 = card["y"]
             card_x2 = card["x"] + card_w
@@ -4079,7 +5389,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             if overlap_x2 > overlap_x1 and overlap_y2 > overlap_y1:
                 overlap_area = (overlap_x2 - overlap_x1) * (overlap_y2 - overlap_y1)
                 card_area = card_w * card_h
-                if overlap_area >= card_area * 0.3:  # 30%重叠
+                if overlap_area >= card_area * self.SELECT_OVERLAP_RATIO:
                     self._select(name)
         
         # 删除选择框
@@ -4087,9 +5397,211 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         self.select_box = None
     
     # ==================== 区域大小调整 ====================
+
+    def _get_zone_resize_limits(self, zone_name: str) -> Tuple[int, int, int, int]:
+        """获取团区域可调整的行列范围。"""
+        min_cols = 2
+        min_rows = 2
+        if zone_name == "未分团":
+            return min_cols, min_rows, 30, 30
+        return min_cols, min_rows, 15, 15
+
+    def _fit_zone_size_for_player_count(
+        self,
+        zone_name: str,
+        target_cols: int,
+        target_rows: int,
+        player_count: int,
+        orig_size: Dict[str, int] = None,
+    ) -> Tuple[int, int]:
+        """把团区域行列修正到可容纳指定玩家数。"""
+        min_cols, min_rows, max_cols, max_rows = self._get_zone_resize_limits(zone_name)
+        target_cols = min(max(min_cols, int(target_cols)), max_cols)
+        target_rows = min(max(min_rows, int(target_rows)), max_rows)
+
+        if player_count <= target_cols * target_rows:
+            return target_cols, target_rows
+
+        orig_cols = int((orig_size or {}).get("cols", target_cols))
+        orig_rows = int((orig_size or {}).get("rows", target_rows))
+
+        if target_cols != orig_cols and target_rows == orig_rows:
+            target_cols = min(max_cols, max(target_cols, ceil(player_count / target_rows)))
+            if player_count <= target_cols * target_rows:
+                return target_cols, target_rows
+
+        if target_rows != orig_rows and target_cols == orig_cols:
+            target_rows = min(max_rows, max(target_rows, ceil(player_count / target_cols)))
+            if player_count <= target_cols * target_rows:
+                return target_cols, target_rows
+
+        best = None
+        for cols in range(min_cols, max_cols + 1):
+            for rows in range(min_rows, max_rows + 1):
+                if cols * rows < player_count:
+                    continue
+                rank = (
+                    (cols - target_cols) ** 2 + (rows - target_rows) ** 2,
+                    cols * rows,
+                    cols,
+                    rows,
+                )
+                if best is None or rank < best[0]:
+                    best = (rank, cols, rows)
+
+        if best:
+            return best[1], best[2]
+        return max_cols, max_rows
+
+    def _get_zone_player_names_in_cell_order(self, zone_name: str) -> List[str]:
+        """按当前格子位置的竖向优先顺序获取团内玩家。"""
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return [
+                name for name, card in self.cards.items()
+                if card.get("group") == zone_name
+            ]
+
+        max_cols, max_rows = self._get_zone_max_cells(zone)
+
+        def order_key(item):
+            name, card = item
+            col, row = self._pos_to_cell(zone, card["x"], card["y"])
+            col = max(0, col)
+            row = max(0, row)
+            return (col * max_rows + row, col, row, name)
+
+        zone_cards = [
+            (name, card) for name, card in self.cards.items()
+            if card.get("group") == zone_name
+        ]
+        zone_cards.sort(key=order_key)
+        return [name for name, _card in zone_cards]
+
+    def _constrain_zone_resize_cells(
+        self,
+        zone_name: str,
+        target_cols: int,
+        target_rows: int,
+        orig_size: Dict[str, int] = None,
+    ) -> Tuple[int, int]:
+        """确保调整后的团区域容量足够容纳当前玩家。"""
+        player_count = sum(1 for card in self.cards.values() if card.get("group") == zone_name)
+        return self._fit_zone_size_for_player_count(
+            zone_name,
+            target_cols,
+            target_rows,
+            player_count,
+            orig_size,
+        )
+
+    def _reflow_zone_cards(self, zone_name: str, ordered_players: List[str] = None):
+        """按竖向优先顺序把团内玩家补位到当前区域格子中。"""
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return
+
+        players = ordered_players or self._get_zone_player_names_in_cell_order(zone_name)
+        max_cols, max_rows = self._get_zone_max_cells(zone)
+
+        self._init_zone_occupancy(zone_name)
+        self.cell_occupancy[zone_name].clear()
+
+        for idx, player_name in enumerate(players):
+            card = self.cards.get(player_name)
+            if not card:
+                continue
+
+            col, row = self._cell_for_vertical_order(idx, max_cols, max_rows)
+            self._occupy_cell(zone_name, col, row, player_name)
+            px, py = self._cell_to_pos(zone, col, row)
+            card["x"] = px
+            card["y"] = py
+            card["group"] = zone_name
+            self._move_card_to(player_name, px, py)
+
+    def _apply_zone_size(
+        self,
+        zone_name: str,
+        cols: int,
+        rows: int,
+        reflow_cards: bool = True,
+        ordered_players: List[str] = None,
+    ):
+        """应用团区域格子尺寸，并同步区域和卡片位置。"""
+        if reflow_cards:
+            ordered_players = ordered_players or self._get_zone_player_names_in_cell_order(zone_name)
+            cols, rows = self._fit_zone_size_for_player_count(
+                zone_name,
+                cols,
+                rows,
+                len(ordered_players),
+                self.zone_sizes.get(zone_name, {"cols": cols, "rows": rows}),
+            )
+        self.zone_sizes[zone_name] = {"cols": cols, "rows": rows}
+
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return
+
+        new_w, new_h = self._get_zone_size_for_cells(cols, rows)
+        zone["w"] = new_w
+        zone["h"] = new_h
+
+        sx, sy = self._to_screen(zone["x"], zone["y"])
+        sw = new_w * self.zoom
+        sh = new_h * self.zoom
+
+        items = self.zone_items.get(zone_name)
+        if items:
+            self.canvas.coords(items["bg"], sx, sy, sx + sw, sy + sh)
+
+            font_size = max(10, int(14 * self.zoom))
+            self.canvas.itemconfigure(
+                items["label"],
+                text=zone_name,
+                font=("Microsoft YaHei UI", font_size, "bold"),
+            )
+            line1_y = sy - 50 * self.zoom
+            self.canvas.coords(items["label"], sx + sw / 2, line1_y)
+
+            if items.get("icon"):
+                label_bbox = self.canvas.bbox(items["label"])
+                if label_bbox:
+                    icon_x = label_bbox[0] - 27 * self.zoom
+                    icon_y = line1_y + 3 * self.zoom
+                    self.canvas.coords(items["icon"], icon_x, icon_y)
+
+            if items.get("stats_label"):
+                label_bbox = self.canvas.bbox(items["label"])
+                if label_bbox:
+                    stats_x = label_bbox[2] + 20 * self.zoom
+                    self.canvas.coords(items["stats_label"], stats_x, line1_y)
+
+            line2_y = sy - 20 * self.zoom
+            if items.get("role_label"):
+                self.canvas.coords(items["role_label"], sx + sw / 2, line2_y)
+
+            handle_size = 16 * self.zoom
+            self.canvas.coords(
+                items["handle"],
+                sx + sw - handle_size,
+                sy + sh - handle_size,
+                sx + sw,
+                sy + sh,
+            )
+            self.canvas.coords(
+                items["handle_icon"],
+                sx + sw - handle_size / 2,
+                sy + sh - handle_size / 2,
+            )
+
+        if reflow_cards:
+            self._reflow_zone_cards(zone_name, ordered_players)
     
     def _start_resize(self, zone_name: str, event):
         """开始调整区域大小"""
+        self._begin_history_action(f"调整团区域 {zone_name}")
         # 获取屏幕坐标并转换为逻辑坐标（统一使用逻辑坐标）
         raw_start_x = self.canvas.canvasx(event.x)
         raw_start_y = self.canvas.canvasy(event.y)
@@ -4099,7 +5611,8 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             "zone": zone_name,
             "start_x": start_x,
             "start_y": start_y,
-            "orig_size": self.zone_sizes.get(zone_name, {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS}).copy()
+            "orig_size": self.zone_sizes.get(zone_name, {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS}).copy(),
+            "ordered_players": self._get_zone_player_names_in_cell_order(zone_name),
         }
         self.canvas.config(cursor="sizing")
     
@@ -4118,97 +5631,47 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         
         # 计算新的列数和行数（使用逻辑尺寸）
         orig = self.resize_data["orig_size"]
-        new_cols = max(2, orig["cols"] + int(dx / self.CELL_W))
-        new_rows = max(2, orig["rows"] + int(dy / self.CELL_H))
-        
-        # 限制最大值
-        if zone_name == "未分团":
-            new_cols = min(30, new_cols)
-            new_rows = min(30, new_rows)
-        else:
-            new_cols = min(15, new_cols)
-            new_rows = min(15, new_rows)
-        
-        # 更新区域大小
-        self.zone_sizes[zone_name] = {"cols": new_cols, "rows": new_rows}
-        
-        # 更新区域显示
-        zone = self.zones.get(zone_name)
-        if zone:
-            new_w = new_cols * self.CELL_W + 20
-            new_h = new_rows * self.CELL_H + 20
-            
-            # 应用缩放
-            sx, sy = self._to_screen(zone["x"], zone["y"])
-            sw = new_w * self.zoom
-            sh = new_h * self.zoom
-            
-            items = self.zone_items.get(zone_name)
-            if items:
-                # 更新背景
-                self.canvas.coords(items["bg"], sx, sy, sx + sw, sy + sh)
-                
-                # 更新第一行：团名（字号随缩放变化）
-                font_size = max(10, int(14 * self.zoom))
-                self.canvas.itemconfigure(items["label"], text=zone_name,
-                                        font=("Microsoft YaHei UI", font_size, "bold"))
-                line1_y = sy - 50 * self.zoom
-                self.canvas.coords(items["label"], sx + sw / 2, line1_y)
-                
-                # 更新图标位置
-                if items.get("icon"):
-                    label_bbox = self.canvas.bbox(items["label"])
-                    if label_bbox:
-                        icon_x = label_bbox[0] - 27 * self.zoom
-                        icon_y = line1_y + 3 * self.zoom
-                        self.canvas.coords(items["icon"], icon_x, icon_y)
-                
-                # 更新统计数据位置
-                if items.get("stats_label"):
-                    label_bbox = self.canvas.bbox(items["label"])
-                    if label_bbox:
-                        stats_x = label_bbox[2] + 20 * self.zoom
-                        self.canvas.coords(items["stats_label"], stats_x, line1_y)
-                
-                # 更新第二行：职业检查（字号随缩放变化）
-                line2_y = sy - 20 * self.zoom
-                if items.get("role_label"):
-                    self.canvas.coords(items["role_label"], sx + sw / 2, line2_y)
-                
-                # 更新手柄位置
-                handle_size = 16 * self.zoom
-                self.canvas.coords(items["handle"],
-                    sx + sw - handle_size, sy + sh - handle_size,
-                    sx + sw, sy + sh)
-                self.canvas.coords(items["handle_icon"],
-                    sx + sw - handle_size / 2, sy + sh - handle_size / 2)
-            
-            zone["w"] = new_w
-            zone["h"] = new_h
+        card_w, card_h, gap_x, gap_y = self._get_cell_dimensions()
+        new_cols = max(2, orig["cols"] + int(dx / (card_w + gap_x)))
+        new_rows = max(2, orig["rows"] + int(dy / (card_h + gap_y)))
+        new_cols, new_rows = self._constrain_zone_resize_cells(zone_name, new_cols, new_rows, orig)
+        current_size = self.zone_sizes.get(zone_name, {})
+        if current_size.get("cols") == new_cols and current_size.get("rows") == new_rows:
+            return
+        self._apply_zone_size(
+            zone_name,
+            new_cols,
+            new_rows,
+            reflow_cards=True,
+            ordered_players=self.resize_data.get("ordered_players"),
+        )
     
     def _end_resize(self, zone_name: str, event):
         """结束调整区域大小"""
-        # 实时保存区域大小
-        zone = self.zones.get(zone_name)
-        if zone:
-            # 计算新的行列数（使用与 _build_zones 中相同的公式）
-            # CELL_W = CARD_W + RATING_W + 8 = 152
-            # CELL_H = CARD_H + DATA_H + 6 = 52
-            cell_w = self.CELL_W  # 152
-            cell_h = self.CELL_H  # 52
-            margin = 20
-
-            # 减去边距后计算
-            new_cols = max(1, int((zone["w"] - margin + cell_w - 1) / cell_w))
-            new_rows = max(1, int((zone["h"] - margin + cell_h - 1) / cell_h))
-
-            self.zone_sizes[zone_name] = {"cols": new_cols, "rows": new_rows}
+        current_size = self.zone_sizes.get(zone_name, {"cols": self.DEFAULT_COLS, "rows": self.DEFAULT_ROWS})
+        orig_size = getattr(self, "resize_data", {}).get("orig_size", current_size) if getattr(self, "resize_data", None) else current_size
+        new_cols, new_rows = self._constrain_zone_resize_cells(
+            zone_name,
+            current_size.get("cols", self.DEFAULT_COLS),
+            current_size.get("rows", self.DEFAULT_ROWS),
+            orig_size,
+        )
+        self._apply_zone_size(
+            zone_name,
+            new_cols,
+            new_rows,
+            reflow_cards=True,
+            ordered_players=getattr(self, "resize_data", {}).get("ordered_players") if getattr(self, "resize_data", None) else None,
+        )
+        self._save_positions_realtime()
+        self._update_zone_labels()
 
         self.resize_data = None
         self.canvas.config(cursor="arrow")
 
         # 自动保存
         self._auto_save_config()
+        self._commit_history_action(f"调整团区域 {zone_name}")
     
     # ==================== 工具功能 ====================
     
@@ -4218,15 +5681,11 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         state = "hidden" if self.hide_rating else "normal"
         self.canvas.itemconfigure("rating_box", state=state)
         self.canvas.itemconfigure("rating_text", state=state)
-        
-        # 更新按钮状态（亮/灰）
-        if self.hide_rating:
-            self.rating_btn.configure(text_color="#555555")
-        else:
-            self.rating_btn.configure(text_color=COLORS["gold"])
+        self._refresh_visibility_buttons()
+        self._auto_save_config()
     
     def _auto_align_zone(self, zone_name: str):
-        """自动对齐某个区域的卡片（新规则：团长1-1，其他按职业横向排序，同职业按赛季平均分排序）"""
+        """自动对齐某个区域的卡片（团长1-1，其他按职业排序，同职业按赛季平均分排序）"""
         zone = self.zones.get(zone_name)
         if not zone:
             return
@@ -4235,6 +5694,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
         zone_cards = [(n, c) for n, c in self.cards.items() if c["group"] == zone_name]
         if not zone_cards:
             return
+        self._record_undo_state(f"整理 {zone_name}")
 
         # 获取团长
         leader_name = self.group_leaders.get(zone_name)
@@ -4255,7 +5715,7 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             sect = member.sect or ""
             sect_idx = self.SECT_ORDER.index(sect) if sect in self.SECT_ORDER else len(self.SECT_ORDER)
             score = member.season_avg_score if member.season_avg_score else 0
-            # 职业优先（横向排序），同职业按分数降序
+            # 职业优先，同职业按分数降序
             return (1, sect_idx, -score)  # 1 表示非团长
 
         zone_cards.sort(key=sort_key)
@@ -4266,13 +5726,12 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
         max_cols, max_rows = self._get_zone_max_cells(zone)
 
-        # 按顺序放置卡片（横向排序：1-1, 1-2, 1-3, 1-4, 1-5, 2-1...）
+        # 按顺序放置卡片（竖向优先：1-1, 2-1, 3-1, 4-1, 5-1, 1-2...）
         for idx, (name, card) in enumerate(zone_cards):
-            row = idx // max_cols
-            col = idx % max_cols
+            col, row = self._cell_for_vertical_order(idx, max_cols, max_rows)
 
             # 如果超出区域范围，跳过
-            if row >= max_rows:
+            if idx >= max_cols * max_rows:
                 continue
 
             # 占用格子
@@ -4356,6 +5815,9 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             self.canvas.coords(items["d_text"],
                 sx + scaled_data_w / 2, data_y + scaled_data_h / 2)
             self.canvas.itemconfigure(items["d_text"], font=("Microsoft YaHei UI", d_font_size))
+        
+        if "selection_visuals" in items:
+            self._update_card_selection_visual(name)
     
     def _validate_card_elements(self):
         """验证并清理可能多余的元素（防止拖动后出现重复数据文本）"""
@@ -4402,8 +5864,13 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
 
     def _auto_align_all(self):
         """自动对齐所有区域"""
-        for zone_name in self.zones:
-            self._auto_align_zone(zone_name)
+        self._record_undo_state("整理全部")
+        self._suspend_history_capture = True
+        try:
+            for zone_name in self.zones:
+                self._auto_align_zone(zone_name)
+        finally:
+            self._suspend_history_capture = False
         # 自动保存
         self._auto_save_config()
     
@@ -4430,9 +5897,12 @@ class SandboxPanel(SandboxConfigMixin, SandboxGridMixin, SandboxStatsMixin, ctk.
             new_group = card["group"]
             
             # 检查是否被移入请假分区
-            if new_group == "请假" and self.current_match_name:
-                # 记录请假同步信息
-                leave_updates.append((name, self.current_match_name))
+            if new_group == "请假":
+                if self.current_match_name:
+                    # 记录请假同步信息
+                    leave_updates.append((name, self.current_match_name))
+                # 请假是场次考勤状态，不覆盖成员的长期所属团
+                continue
             
             # 更新数据模型（不触发通知）
             self.data_service.update_member_group(name, new_group, notify=False)

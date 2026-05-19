@@ -257,12 +257,14 @@ class SandboxStatsMixin:
         state = "hidden" if self.hide_data else "normal"
         self.canvas.itemconfigure("data_box", state=state)
         self.canvas.itemconfigure("data_text", state=state)
+        if hasattr(self, "_update_card_selection_visual"):
+            for player_name in list(getattr(self, "selected", set())):
+                self._update_card_selection_visual(player_name)
 
-        # 更新按钮状态（亮/灰）
-        if self.hide_data:
-            self.data_btn.configure(text_color="#555555")
-        else:
-            self.data_btn.configure(text_color=COLORS["gold"])
+        if hasattr(self, "_refresh_visibility_buttons"):
+            self._refresh_visibility_buttons()
+        if hasattr(self, "_auto_save_config"):
+            self._auto_save_config()
 
     def _update_data_texts(self):
         """更新所有卡片的数据文本"""

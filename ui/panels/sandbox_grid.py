@@ -71,6 +71,29 @@ class SandboxGridMixin:
         max_rows = max(1, int((zone["h"] - offset_y) // (card_h + gap_y)))
         return max_cols, max_rows
 
+    def _get_zone_size_for_cells(self, cols: int, rows: int) -> Tuple[float, float]:
+        """根据真实格子步长计算区域尺寸，确保区域完全包住卡片。"""
+        card_w, card_h, gap_x, gap_y = self._get_cell_dimensions()
+        width = max(1, cols) * (card_w + gap_x) + get_px(20)
+        height = max(1, rows) * (card_h + gap_y) + get_px(40)
+        return width, height
+
+    @staticmethod
+    def _cell_for_vertical_order(index: int, max_cols: int, max_rows: int) -> Tuple[int, int]:
+        """按竖向优先顺序把序号转换成格子坐标。"""
+        max_cols = max(1, max_cols)
+        max_rows = max(1, max_rows)
+        col = index // max_rows
+        row = index % max_rows
+        return col, row
+
+    @staticmethod
+    def _iter_vertical_first_cells(max_cols: int, max_rows: int):
+        """按列优先遍历格子：1-1、2-1、3-1... 再到下一列。"""
+        for col in range(max(1, max_cols)):
+            for row in range(max(1, max_rows)):
+                yield col, row
+
     def _init_zone_occupancy(self, zone_name: str):
         """初始化区域的占用记录"""
         if zone_name not in self.cell_occupancy:
@@ -163,6 +186,19 @@ class SandboxGridMixin:
                     if 0 <= new_col < max_cols and 0 <= new_row < max_rows:
                         if self._is_cell_free(zone_name, new_col, new_row):
                             return new_col, new_row
+
+        return None
+
+    def _find_first_free_cell(self, zone_name: str) -> Optional[Tuple[int, int]]:
+        """按竖向优先顺序寻找第一个空闲格子。"""
+        zone = self.zones.get(zone_name)
+        if not zone:
+            return None
+
+        max_cols, max_rows = self._get_zone_max_cells(zone)
+        for col, row in self._iter_vertical_first_cells(max_cols, max_rows):
+            if self._is_cell_free(zone_name, col, row):
+                return col, row
 
         return None
 

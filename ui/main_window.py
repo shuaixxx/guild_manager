@@ -503,6 +503,8 @@ class MainWindow:
         self.panels["sandbox"] = SandboxPanel(self.content_frame, self.data_service)
         # 设置应用分团的回调（直接更新表格单元格，避免全局刷新）
         self.panels["sandbox"].on_apply_groups_callback = self._on_apply_groups_from_sandbox
+        # 沙盘配置内部自动保存后，同步写入整体存档
+        self.panels["sandbox"].auto_save_callback = self._auto_save
 
     def _setup_panel_connections(self):
         """设置各面板之间的连接回调"""
@@ -824,8 +826,13 @@ class MainWindow:
         if "sandbox" in self.panels:
             try:
                 self.save_service.sandbox_layout = self.panels["sandbox"].save_layout()
+                self.save_service.sandbox_configs = self.panels["sandbox"].get_configs_for_save()
+                self.save_service.active_config_name = self.panels["sandbox"].active_config_name
             except Exception as e:
                 logger.warning("自动保存获取沙盘布局失败: %s", e, exc_info=True)
+                self.save_service.sandbox_layout = {}
+                self.save_service.sandbox_configs = {}
+                self.save_service.active_config_name = None
         
         # 获取列配置
         self.save_service.column_config = {}

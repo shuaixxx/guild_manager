@@ -11,8 +11,6 @@ from typing import Any, Dict, Optional
 
 import customtkinter as ctk
 
-from config import COLORS
-
 
 class SandboxConfigMixin:
     """沙盘配置、存档布局相关行为。"""
@@ -33,6 +31,10 @@ class SandboxConfigMixin:
             "saved_zone_positions": self.saved_zone_positions.copy(),
             "saved_view": self.saved_view.copy(),
             "zone_sizes": self.zone_sizes.copy(),
+            "zoom_index": self.zoom_index,
+            "data_mode": self.data_mode,
+            "hide_rating": self.hide_rating,
+            "hide_data": self.hide_data,
             "cell_occupancy": {
                 k: {f"{key[0]},{key[1]}": v for key, v in val.items()}
                 for k, val in self.cell_occupancy.items()
@@ -53,6 +55,24 @@ class SandboxConfigMixin:
         self.saved_zone_positions = config_data.get("saved_zone_positions", {})
         self.saved_view = config_data.get("saved_view", {})
         self.zone_sizes = config_data.get("zone_sizes", {})
+        self.hide_rating = bool(config_data.get("hide_rating", False))
+        self.hide_data = bool(config_data.get("hide_data", False))
+
+        saved_zoom_index = config_data.get("zoom_index", self.DEFAULT_ZOOM_INDEX)
+        if 0 <= saved_zoom_index < len(self.ZOOM_LEVELS):
+            self.zoom_index = saved_zoom_index
+            self.zoom = self.ZOOM_LEVELS[self.zoom_index]
+
+        saved_data_mode = config_data.get("data_mode", "season")
+        if saved_data_mode in ["season", "latest", "attendance"]:
+            self.data_mode = saved_data_mode
+
+        if hasattr(self, "_refresh_data_mode_buttons"):
+            self._refresh_data_mode_buttons()
+        if hasattr(self, "_refresh_visibility_buttons"):
+            self._refresh_visibility_buttons()
+        if hasattr(self, "zoom_display"):
+            self.zoom_display.configure(text=self.ZOOM_LABELS[self.zoom_index])
 
         # 如果当前配置是场次配置，设置对应的 match_name
         if self.active_config_name and self._is_match_config(self.active_config_name):
@@ -71,13 +91,6 @@ class SandboxConfigMixin:
                 else:
                     coord = tuple(key)
                 self.cell_occupancy[zone_name][coord] = value
-
-        # 根据 saved_positions 更新 data_service 中成员的分组
-        if self.saved_positions:
-            for grp, players_pos in self.saved_positions.items():
-                for player_name in players_pos.keys():
-                    if player_name in self.data_service.active_members:
-                        self.data_service.active_members[player_name].group = grp
 
         # 刷新整个沙盘UI（不保存当前位置，避免覆盖配置数据）
         self._skip_position_save = True
@@ -393,7 +406,9 @@ class SandboxConfigMixin:
             "zone_sizes": {k: v.copy() for k, v in self.zone_sizes.items()},
             "player_roles": self.player_roles.copy(),
             "zoom_index": self.zoom_index,  # 保存缩放级别
-            "data_mode": self.data_mode,  # 保存显示模式（赛季/最新/考勤）
+            "data_mode": self.data_mode,  # 保存显示模式（赛季/最新场次/考勤）
+            "hide_rating": self.hide_rating,
+            "hide_data": self.hide_data,
         }
 
     def load_layout(self, layout: Dict[str, Any]):
@@ -405,6 +420,8 @@ class SandboxConfigMixin:
         self.group_leaders = layout.get("leaders", {})
         self.player_marks = {k: v.copy() for k, v in layout.get("marks", {}).items()}
         self.player_roles = layout.get("player_roles", {}).copy()
+        self.hide_rating = bool(layout.get("hide_rating", False))
+        self.hide_data = bool(layout.get("hide_data", False))
 
         # 加载缩放级别
         saved_zoom_index = layout.get("zoom_index", self.DEFAULT_ZOOM_INDEX)
@@ -412,23 +429,15 @@ class SandboxConfigMixin:
             self.zoom_index = saved_zoom_index
             self.zoom = self.ZOOM_LEVELS[self.zoom_index]
 
-        # 加载并应用显示模式（赛季/最新/考勤）
+        # 加载并应用显示模式（赛季/最新场次/考勤）
         saved_data_mode = layout.get("data_mode", "season")
         if saved_data_mode in ["season", "latest", "attendance"]:
             self.data_mode = saved_data_mode
-            # 更新按钮状态
-            if saved_data_mode == "season":
-                self.season_btn.configure(text="● 赛季", text_color=COLORS["gold"])
-                self.latest_btn.configure(text="○ 最新", text_color="#888888")
-                self.attendance_btn.configure(text="○ 考勤", text_color="#888888")
-            elif saved_data_mode == "latest":
-                self.season_btn.configure(text="○ 赛季", text_color="#888888")
-                self.latest_btn.configure(text="● 最新", text_color=COLORS["gold"])
-                self.attendance_btn.configure(text="○ 考勤", text_color="#888888")
-            elif saved_data_mode == "attendance":
-                self.season_btn.configure(text="○ 赛季", text_color="#888888")
-                self.latest_btn.configure(text="○ 最新", text_color="#888888")
-                self.attendance_btn.configure(text="● 考勤", text_color=COLORS["gold"])
+
+        if hasattr(self, "_refresh_data_mode_buttons"):
+            self._refresh_data_mode_buttons()
+        if hasattr(self, "_refresh_visibility_buttons"):
+            self._refresh_visibility_buttons()
 
         # 更新UI显示
         if hasattr(self, "zoom_display"):
