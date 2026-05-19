@@ -1,0 +1,13 @@
+# 诛仙世界帮会联赛分析管理系统 V3.0
+# 依赖包列表
+
+# 数据处理
+pandas>=1.3.0
+openpyxl>=3.0.0
+
+# GUI框架
+customtkinter>=5.2.0
+tksheet>=7.0.0
+
+# 图像处理（可选，用于emoji显示）
+Pillow>=8.0.0
